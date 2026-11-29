@@ -1623,8 +1623,13 @@ try {
     && src.includes('这个项目里没有 .tex，需要自己从「文件树」里选文件'))
 
   // 4) 发送选中内容：右键那一刻就把选区抓下来，菜单期间丢了还有备份
+  //    注意：菜单项点下去第一件事是 patch({menu:null})，快照必须在这之前取。
   ok('右键抓下选区（菜单后丢失也能发）',
-    src.includes('selection: selection') && src.includes('var captured = store.menu && store.menu.selection'))
+    src.includes('selection: selection')
+    && src.includes('var captured = snapshot || (store.menu && store.menu.selection)')
+    && /var snapshot = store\.menu\.selection[\s\S]{0,120}patch\(\{ menu: null \}\)/.test(src))
+  ok('没有选中文字时按鼠标所在行发（不再永远发第 1 行）',
+    /var picked = selection && String\(selection\.text \|\| ''\)\.trim\(\)[\s\S]{0,200}fromLine: line, toLine: line/.test(src))
   ok('发送失败不再静默', src.includes('发送选中内容失败：'))
 
   globalThis.fetch = realFetch
@@ -3906,6 +3911,423 @@ try {
   store.notice = ''
 } catch (error) {
   bad('智能缩进·扩展测试抛错', String(error.message))
+}
+
+
+console.log('38) 记住上次光标/浏览位置（按文件持久化，重开 DSH 也能回到原处）')
+try {
+  const src = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  // client-smoke 的 window 是手搓的、没有 localStorage → 这里补一个内存版（本节放最后，不影响前面的用例）
+  const memStore = new Map()
+  globalThis.window.localStorage = {
+    getItem(key) { return memStore.has(key) ? memStore.get(key) : null },
+    setItem(key, value) { memStore.set(key, String(value)) },
+    removeItem(key) { memStore.delete(key) }
+  }
+
+  const rememberCursor = bundle.__rememberCursor
+  const recallCursor = bundle.__recallCursor
+  const cursorStoreKey = bundle.__cursorStoreKey
+  const captureCursor = bundle.__captureCursor
+  const applyCursor = bundle.__applyCursor
+  ;[
+    ['导出 __rememberCursor', rememberCursor],
+    ['导出 __recallCursor', recallCursor],
+    ['导出 __cursorStoreKey', cursorStoreKey],
+    ['导出 __captureCursor', captureCursor],
+    ['导出 __applyCursor', applyCursor]
+  ].forEach(([label, fn]) => (typeof fn === 'function' ? ok(label) : bad(label + ' 缺失')))
+
+  // 键：根目录去尾斜杠 + 小写；相对路径保留大小写
+  cursorStoreKey('E:\\proj\\', 'sub/Main.tex') === cursorStoreKey('E:\\proj', 'sub/Main.tex')
+    ? ok('键：根目录尾斜杠与大小写归一')
+    : bad('键没有归一', cursorStoreKey('E:\\proj\\', 'a.tex'))
+  cursorStoreKey('E:\\proj', 'A.tex') !== cursorStoreKey('E:\\proj', 'a.tex')
+    ? ok('键：相对路径区分大小写（Linux 项目也安全）')
+    : bad('相对路径被错误地小写化')
+
+  // 存取往返
+  memStore.clear()
+  rememberCursor('E:\\proj', 'main.tex', { line: 42, col: 3, top: 30, delta: 12 })
+  const back = recallCursor('E:\\proj', 'main.tex')
+  back && back.line === 42 && back.col === 3 && back.top === 30 && back.delta === 12
+    ? ok('存取往返：行/列/视口首行/像素偏移都记住')
+    : bad('存取往返不对', JSON.stringify(back))
+
+  rememberCursor('E:\\proj\\', 'main.tex', { line: 43 })
+  recallCursor('E:\\proj', 'main.tex').line === 43
+    ? ok('同一个文件（根目录写法不同）认作一处')
+    : bad('根目录写法不同就丢了位置')
+
+  recallCursor('E:\\proj', 'other.tex') === null
+    ? ok('没打开过的文件不返回位置（不瞎跳）')
+    : bad('没记录的文件也回了位置')
+
+  rememberCursor('E:\\proj', 'bad.tex', { line: 0 })
+  recallCursor('E:\\proj', 'bad.tex') === null
+    ? ok('非法行号不写入')
+    : bad('行号 0 也被记住了')
+
+  // 上限：超过 300 个文件丢最久没碰的
+  memStore.clear()
+  rememberCursor('E:\\proj', 'old.tex', { line: 1 })
+  const oldEntry = JSON.parse(memStore.get('moling_latex.cursor.v1'))
+  const oldKey = Object.keys(oldEntry)[0]
+  oldEntry[oldKey].at = 1000   // 摆成最久没碰的那一条
+  memStore.set('moling_latex.cursor.v1', JSON.stringify(oldEntry))
+  for (let i = 0; i < 305; i++) rememberCursor('E:\\proj', 'f' + i + '.tex', { line: 1 })
+  const kept = JSON.parse(memStore.get('moling_latex.cursor.v1'))
+  Object.keys(kept).length <= 300
+    ? ok('超过 300 个文件时裁剪（不会把 localStorage 塞爆）', Object.keys(kept).length + ' 条')
+    : bad('没有裁剪', Object.keys(kept).length + ' 条')
+  !kept[oldKey] && recallCursor('E:\\proj', 'f304.tex')
+    ? ok('裁剪时丢的是最久没碰的')
+    : bad('裁剪丢错了条目')
+
+  // 假 CM 文档：用来验 captureCursor / applyCursor
+  function fakeView(text, caret, scrollTop) {
+    const lines = text.split('\n')
+    const lineFrom = (n) => {
+      let from = 0
+      for (let i = 0; i < n - 1; i++) from += lines[i].length + 1
+      return from
+    }
+    const doc = {
+      lines: lines.length,
+      line(n) { const from = lineFrom(n); return { from, to: from + lines[n - 1].length, number: n } },
+      lineAt(pos) {
+        for (let i = 0; i < lines.length; i++) {
+          const from = lineFrom(i + 1)
+          if (pos <= from + lines[i].length) return { from, to: from + lines[i].length, number: i + 1 }
+        }
+        const n = lines.length
+        return { from: lineFrom(n), to: lineFrom(n) + lines[n - 1].length, number: n }
+      }
+    }
+    const lineHeight = 20
+    const view = {
+      state: { doc, selection: { main: { head: caret } } },
+      scrollDOM: { scrollTop: scrollTop || 0, clientHeight: 100 },
+      lineBlockAtHeight(top) {
+        const index = Math.min(lines.length - 1, Math.max(0, Math.floor(top / lineHeight)))
+        return { from: lineFrom(index + 1), top: index * lineHeight }
+      },
+      lineBlockAt(from) {
+        const number = doc.lineAt(from).number
+        return { from: lineFrom(number), top: (number - 1) * lineHeight }
+      },
+      dispatch(tr) { this.state.selection.main.head = tr.selection.anchor }
+    }
+    return view
+  }
+
+  const fakeViewGoto = (view, line) => {
+    const from = view.state.doc.line(line).from
+    view.state.selection.main.head = from
+    return view
+  }
+
+  const text5 = ['a', 'bb', 'ccc', 'dddd', 'eeeee'].join('\n')
+  const viewA = fakeView(text5, text5.indexOf('ccc') + 2, 65)
+  const captured = captureCursor(viewA)
+  captured && captured.line === 3 && captured.col === 2 && captured.top === 4 && captured.delta === 5
+    ? ok('取出光标：行/列 + 视口首行/偏移')
+    : bad('取出光标不对', JSON.stringify(captured))
+
+  const viewB = fakeView(text5, 0, 0)
+  applyCursor(viewB, { line: 4, col: 1, top: 2, delta: 7 })
+  viewB.state.selection.main.head === text5.indexOf('dddd') + 1
+    ? ok('放回光标：行 + 列')
+    : bad('光标没放回指定列', String(viewB.state.selection.main.head))
+  viewB.scrollDOM.scrollTop === (4 - 1) * 20 + 7
+    ? ok('放回视口：停在原来那一行（不再总是跳回文首）')
+    : bad('视口没放回去', String(viewB.scrollDOM.scrollTop))
+
+  // 实测 main.tex 存的是 line:266 / top:1（视图被隐藏时 scrollTop 读成 0）——
+  // 只按 top 还原就是"重新进来还在开头"。光标行更可信，必须优先。
+  const viewE = fakeView(Array.from({ length: 300 }, (_, i) => 'line' + (i + 1)).join('\n'), 0, 0)
+  applyCursor(viewE, { line: 266, col: 0, top: 1, delta: 0 })
+  viewE.scrollDOM.scrollTop === (266 - 1) * 20
+    ? ok('记得住光标行时忽略「top:1」这种假视口值（真因：隐藏时 scrollTop 读成 0）')
+    : bad('被假 top 带去开头了', String(viewE.scrollDOM.scrollTop))
+
+  const viewF = fakeView(Array.from({ length: 300 }, (_, i) => 'line' + (i + 1)).join('\n'), 0, 0)
+  const capturedF = captureCursor(fakeViewGoto(viewF, 266))
+  capturedF && capturedF.line === 266 && capturedF.top === 266
+    ? ok('记录时也不写假视口（top 落在第 1 行但光标在第 266 行 → 记光标行）')
+    : bad('记录时还是写进了假 top', JSON.stringify(capturedF))
+
+  const viewC = fakeView(text5, 0, 0)
+  applyCursor(viewC, { line: 999, col: 99, top: 999, delta: 0 })
+  viewC.state.selection.main.head === text5.length
+    ? ok('行号/列超界时夹到文档末尾（换过版本也不崩）')
+    : bad('超界没夹住', String(viewC.state.selection.main.head))
+
+  // 关键时序：滚动必须等两帧（setDoc 之后立刻写 scrollTop 会被夹回 0 → 重新进来还在开头）
+  const savedRaf = globalThis.requestAnimationFrame
+  const rafQueue = []
+  globalThis.requestAnimationFrame = (fn) => { rafQueue.push(fn); return rafQueue.length }
+  try {
+    const viewD = fakeView(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'].join('\n'), 0, 0)
+    applyCursor(viewD, { line: 7, col: 0, top: 7, delta: 0 })
+    viewD.scrollDOM.scrollTop === 0
+      ? ok('滚动不立刻写（等布局稳了，否则被夹回 0）')
+      : bad('滚动被同步写掉了', String(viewD.scrollDOM.scrollTop))
+    rafQueue.shift()()
+    rafQueue.length && rafQueue.shift()()
+    viewD.scrollDOM.scrollTop === (7 - 1) * 20
+      ? ok('两帧之后才真正滚到上次那行')
+      : bad('两帧后没滚到位', String(viewD.scrollDOM.scrollTop))
+    viewD.state.selection.main.head > 0
+      ? ok('光标同步放回（滚动可以等，光标不用）')
+      : bad('光标没放回')
+  } finally {
+    if (savedRaf === undefined) delete globalThis.requestAnimationFrame
+    else globalThis.requestAnimationFrame = savedRaf
+  }
+
+  // 还原期间不许把「过程位置」当成用户位置存回去（否则第一次记下、第二次又变开头）
+  src.indexOf('if (Date.now() < restoreGuardRef.current) return') >= 0
+    ? ok('还原后 1.2 秒内不落盘（程序性 scrollTop 不会把记忆冲掉）')
+    : bad('没有还原保护窗，记忆会被自己冲掉')
+  src.indexOf('restoreGuardRef.current = 0   // 卸载前这条必须落盘') >= 0
+    ? ok('但卸载/切标签前一定落盘（最后位置不丢）')
+    : bad('卸载时被保护窗挡住了')
+
+  applyCursor(null, { line: 3 }) === false
+    ? ok('没有编辑器时安全返回')
+    : bad('空编辑器没有安全返回')
+
+  // --- 源码接线 ---
+  const hasKey = src.indexOf("var CURSOR_KEY = 'moling_latex.cursor.v1'") >= 0
+  hasKey ? ok('位置存在独立的 localStorage 键下（不混进面板设置）') : bad('没找到 CURSOR_KEY')
+
+  const saveAfterScroll = src.indexOf("cursorHost.addEventListener('keyup', onCursorIdle, true)") >= 0
+    && src.indexOf("cursorHost.addEventListener('mouseup', onCursorIdle, true)") >= 0
+    && src.indexOf("cursorHost.addEventListener('focusout', onCursorIdle, true)") >= 0
+  saveAfterScroll ? ok('停手 400ms 记一次（keyup / mouseup / 焦点移出）') : bad('没有挂光标记忆监听')
+
+  const hasScrollHook = src.indexOf("view.scrollDOM.addEventListener('scroll', onCursorIdle, { passive: true })") >= 0
+    && src.indexOf("view.scrollDOM.removeEventListener('scroll', onCursorIdle)") >= 0
+  hasScrollHook ? ok('滚动也算「停手」（纯滚轮浏览也会被记住）') : bad('没盯滚动，滚了不记')
+
+  const applyCursorSeg = (() => {
+    const at = src.indexOf('function applyCursor(view, pos)')
+    return at < 0 ? '' : src.slice(at, at + 3000)
+  })()
+  const rafScroll = applyCursorSeg.indexOf('requestAnimationFrame(function () { scrollToSaved() })') >= 0
+    && applyCursorSeg.indexOf('schedule(scrollToSaved, 80)') >= 0
+    && applyCursorSeg.indexOf('schedule(scrollToSaved, 800)') >= 0
+  rafScroll
+    ? ok('放回滚动等布局稳了再补，并连补到 800ms（不被夹回 0 —— 这就是「重新进来还在开头」的真因）')
+    : bad('滚动还是只写一次 scrollTop，会被夹回开头')
+
+  applyCursorSeg.indexOf('caretBlock') >= 0 && applyCursorSeg.indexOf("caretBlock.top - Math.round(height / 3)") >= 0
+    ? ok('兜底：真滚不动时至少让上次光标那行看得见（不能停在开头）')
+    : bad('没有光标可见兜底')
+
+  const removedAll = src.indexOf("cursorHost.removeEventListener('keyup', onCursorIdle, true)") >= 0
+    && src.indexOf("cursorHost.removeEventListener('mouseup', onCursorIdle, true)") >= 0
+    && src.indexOf("cursorHost.removeEventListener('focusout', onCursorIdle, true)") >= 0
+  removedAll ? ok('卸载时摘掉监听并补存一次') : bad('监听没摘干净')
+
+  const hasPagehide = src.indexOf("window.addEventListener('pagehide', saveCursor)") >= 0
+    && src.indexOf("window.removeEventListener('pagehide', saveCursor)") >= 0
+  hasPagehide ? ok('刷新/关页面时也存一次（pagehide）') : bad('没有 pagehide 兜底')
+
+  const textEffectAt = src.indexOf('[tab.text]')
+  const restoreAt = src.indexOf('var savedCursor = recallCursor(tab.root, tab.rel)', textEffectAt)
+  restoreAt > -1 && restoreAt > src.indexOf('kernel.setDoc(view, tab.text)', textEffectAt)
+    ? ok('首开：内容到位后才放回光标（空文档上跳没用）')
+    : bad('首开没有恢复光标')
+
+  src.indexOf('if (!cursorState.restored && tab.text && kernel.getDoc(view) === tab.text)') >= 0
+    ? ok('每个文件只恢复一次（之后的外部同步不拽走光标）')
+    : bad('恢复条件缺失或会反复抢光标')
+
+  const legacySaved = src.indexOf('var legacySaved = recallCursor(tab.root, tab.rel)') >= 0
+    && src.indexOf('element0.scrollTop') >= 0
+  legacySaved ? ok('回退编辑器（textarea）也恢复光标与滚动') : bad('回退编辑器没恢复')
+
+  const persistedBeforeExit = src.indexOf('saveCursor()   // 换标签/关标签/切项目前先记下来') >= 0
+    && src.indexOf('saveLegacyCursor()   // 换标签/关标签前先记下来') >= 0
+  persistedBeforeExit ? ok('切标签/关标签前先落一次（不丢最后位置）') : bad('切标签没落盘')
+
+  // 内核版本号没动 = 没碰 lib/vendor/entry.js & cm6.js（改了就必须重建并加一）
+  const cursorBlockAt = src.indexOf("var CURSOR_KEY = 'moling_latex.cursor.v1'")
+  const cursorBlock = cursorBlockAt < 0 ? '' : src.slice(cursorBlockAt, cursorBlockAt + 4000)
+  src.includes("var KERNEL_VERSION = '15'") && cursorBlock.indexOf('KERNEL_VERSION') < 0
+    ? ok('没动编辑器内核（不用重建 cm6.js）')
+    : bad('不该改内核')
+
+  delete globalThis.window.localStorage
+} catch (error) {
+  bad('光标位置记忆测试抛错', String(error.message))
+}
+
+console.log('39) 右栏宽度按会话隔离（DSH 那边只有全局一份，插件侧各存各的）')
+try {
+  const src = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const memStore = new Map()
+  globalThis.window.localStorage = {
+    getItem(key) { return memStore.has(key) ? memStore.get(key) : null },
+    setItem(key, value) { memStore.set(key, String(value)) },
+    removeItem(key) { memStore.delete(key) }
+  }
+
+  const RIGHTBAR_KEY = bundle.__RIGHTBAR_KEY
+  const readRightbarStore = bundle.__readRightbarStore
+  const writeRightbarStore = bundle.__writeRightbarStore
+  const measureRightbarWidth = bundle.__measureRightbarWidth
+  const applyRightbarWidth = bundle.__applyRightbarWidth
+  const syncSessionRightbar = bundle.__syncSessionRightbar
+  const captureRightbarNow = bundle.__captureRightbarNow
+  ;[
+    ['导出 __readRightbarStore', readRightbarStore],
+    ['导出 __writeRightbarStore', writeRightbarStore],
+    ['导出 __measureRightbarWidth', measureRightbarWidth],
+    ['导出 __applyRightbarWidth', applyRightbarWidth],
+    ['导出 __syncSessionRightbar', syncSessionRightbar],
+    ['导出 __captureRightbarNow', captureRightbarNow]
+  ].forEach(([label, fn]) => (typeof fn === 'function' ? ok(label) : bad(label + ' 缺失')))
+
+  RIGHTBAR_KEY === 'moling_latex.rightbar.v1'
+    ? ok('存储键固定（不和别的插件打架）')
+    : bad('存储键不对', String(RIGHTBAR_KEY))
+
+  // 存取往返 / 坏数据不炸
+  memStore.clear()
+  writeRightbarStore({ 'session-a': 420, 'session-b': 360 })
+  const roundTrip = readRightbarStore()
+  roundTrip['session-a'] === 420 && roundTrip['session-b'] === 360
+    ? ok('存取往返')
+    : bad('存取往返不对', JSON.stringify(roundTrip))
+  memStore.set(RIGHTBAR_KEY, '{坏掉的 json')
+  const broken = readRightbarStore()
+  broken && typeof broken === 'object' && Object.keys(broken).length === 0
+    ? ok('存坏了当空表（不会把面板带崩）')
+    : bad('坏数据没兜住', JSON.stringify(broken))
+
+  // 量宽度：主路走 [data-rightbar-col]，兜底走拖拽把手的 style.left
+  const colBox = { width: 0 }
+  let colNode = { getBoundingClientRect() { return { width: colBox.width } } }
+  let handleNode = null
+  globalThis.document = {
+    querySelector(selector) {
+      if (selector === '[data-rightbar-col]') return colNode
+      if (selector === '[data-side="rightbar"]') return handleNode
+      return null
+    }
+  }
+  globalThis.window.innerWidth = 1600
+
+  colBox.width = 420
+  measureRightbarWidth() === 420 ? ok('量宽度：右栏列 DOM 实宽') : bad('主路量错了', String(measureRightbarWidth()))
+
+  colBox.width = 0
+  handleNode = { style: { left: '1180px' } }
+  measureRightbarWidth() === 420 ? ok('量宽度：兜底按把手位置算（1600 - 1180）') : bad('兜底量错了', String(measureRightbarWidth()))
+
+  handleNode = null
+  measureRightbarWidth() === 0 ? ok('量不到时返回 0（不瞎写宽度）') : bad('量不到还返回了值')
+
+  // 写宽度：唯一入口是 ctx.get('layout').panels.setRightbar
+  const applied = []
+  const realCtx = bundle.__store.ctx
+  bundle.__store.ctx = { get(name) { return name === 'layout' ? { panels: { setRightbar(px) { applied.push(px) } } } : undefined } }
+  applyRightbarWidth(420) === true && applied[applied.length - 1] === 420
+    ? ok('写宽度走 layout.panels.setRightbar')
+    : bad('没写进 layout 服务', JSON.stringify(applied))
+  applyRightbarWidth(120) === false && applied.length === 1
+    ? ok('小于 300 的宽度不写（DSH 也会夹回去）')
+    : bad('太窄的值也写了', JSON.stringify(applied))
+  applyRightbarWidth('abc') === false ? ok('非数字不写') : bad('非数字也写了')
+
+  bundle.__store.ctx = { get() { return undefined } }
+  applyRightbarWidth(420) === false && applied.length === 1
+    ? ok('服务没就绪时静默跳过（不报错、不影响其它功能）')
+    : bad('服务缺失时行为不对')
+
+  bundle.__store.ctx = realCtx
+
+  // 切会话：各存各的、切回去要写回来
+  memStore.clear()
+  colBox.width = 420
+  syncSessionRightbar('session-a') === false ? ok('头一次进 A：只记基线，不动宽度') : bad('头一次进就乱写')
+  const afterA = JSON.parse(memStore.get(RIGHTBAR_KEY) || '{}')
+  afterA['session-a'] === 420 ? ok('A 的基线记下了') : bad('A 没记基线', JSON.stringify(afterA))
+
+  bundle.__store.ctx = { get(name) { return name === 'layout' ? { panels: { setRightbar(px) { applied.push(px) } } } : undefined } }
+  applied.length = 0
+  colBox.width = 500   // 在 A 里把右栏拉宽
+  syncSessionRightbar('session-b') === false ? ok('切到没进过的 B：不拿 A 的宽度当 B 的') : bad('切 B 就写了')
+  const afterSwap = JSON.parse(memStore.get(RIGHTBAR_KEY) || '{}')
+  afterSwap['session-a'] === 500 ? ok('离开 A 时把 A 当时的宽度记下了') : bad('A 的宽度没更新', JSON.stringify(afterSwap))
+  afterSwap['session-b'] === 500 ? ok('B 头一次进也记基线（不是在 A 的宽度上钉死）') : bad('B 没记基线', JSON.stringify(afterSwap))
+
+  colBox.width = 340   // 在 B 里拉窄
+  syncSessionRightbar('session-a') === true && applied[applied.length - 1] === 500
+    ? ok('切回 A：把 A 自己的 500 写回去')
+    : bad('切回 A 没写回', JSON.stringify(applied))
+  const beforeIdle = applied.length
+  syncSessionRightbar('session-a') === false && applied.length === beforeIdle
+    ? ok('同一个会话重复调用是空操作（刚拖完不会被旧值弹回去）')
+    : bad('同会话又把宽度弹回去了')
+
+  colBox.width = 500   // DSH 已经按 A 的宽度排好了
+  syncSessionRightbar('session-b') === true && applied[applied.length - 1] === 340
+    ? ok('切回 B：把 B 自己的 340 写回去')
+    : bad('切回 B 没写回', JSON.stringify(applied))
+  bundle.__store.ctx = realCtx
+
+  // 收摊补记
+  colBox.width = 355
+  memStore.delete(RIGHTBAR_KEY)
+  captureRightbarNow()
+  const capturedStore = JSON.parse(memStore.get(RIGHTBAR_KEY) || '{}')
+  capturedStore['session-b'] === 355
+    ? ok('关页面前把当前会话的宽度补记一次')
+    : bad('收摊没补记', JSON.stringify(capturedStore))
+
+  // 源码接线（结构对了功能才真的挂上，光有纯函数不算）
+  const injectLine = (src.match(/var inject = \[[^\]]*\]/) || [''])[0]
+  injectLine.includes("'layout'")
+    ? ok('inject 声明了 layout 依赖')
+    : bad('inject 没加 layout', injectLine)
+
+  const bodyCallAt = src.indexOf('syncSessionRightbar(sessionId)')
+  const bodySwitchAt = bodyCallAt < 0 ? -1 : src.lastIndexOf('switchSession(sessionId)', bodyCallAt)
+  bodySwitchAt >= 0 && bodySwitchAt < bodyCallAt
+    ? ok('Body 效应里切完会话就同步宽度')
+    : bad('Body 没接上宽度同步')
+
+  const subscribed = src.indexOf('observed.subscribe(read)')
+  const serviceAt = src.indexOf("state.ctx.get('sidebarRight')")
+  serviceAt >= 0 && subscribed > serviceAt
+    ? ok('apply 层盯着「右栏当前显示哪个会话」（没开墨灵标签也能换回来）')
+    : bad('没订阅 mounted')
+
+  const switchAt = src.indexOf('function switchSession(id) {')
+  const switchEnd = switchAt < 0 ? -1 : src.indexOf('\n    function ', switchAt + 10)
+  const switchBody = switchAt < 0 || switchEnd < 0 ? '' : src.slice(switchAt, switchEnd)
+  switchBody && !/Rightbar|rightbar/.test(switchBody)
+    ? ok('switchSession 本体没被改（宪法第十三条）')
+    : bad('switchSession 被改动了')
+
+  const widthBlockAt = src.indexOf('function measureRightbarWidth()')
+  const widthBlock = widthBlockAt < 0 ? '' : src.slice(widthBlockAt, widthBlockAt + 1400)
+  widthBlock.includes('[data-side="rightbar"]') && !widthBlock.includes('mP3x-q_')
+    ? ok('读宽度不依赖打包后的哈希类名')
+    : bad('读宽度去解析哈希类名了，版本一升就失效')
+
+  src.includes("var KERNEL_VERSION = '15'")
+    ? ok('没动编辑器内核（不用重建 cm6.js）')
+    : bad('内核版本被动过')
+
+  delete globalThis.document
+  delete globalThis.window.localStorage
+} catch (error) {
+  bad('右栏宽度隔离测试抛错', String(error.message))
 }
 
 console.log(failures === 0 ? '\n全部通过' : `\n失败 ${failures} 项`)
