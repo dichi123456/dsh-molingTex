@@ -475,8 +475,67 @@ try {
   const fallbackOk = /<iframe/.test(fallback) && fallback.includes('blob:fake')
   fallbackOk ? ok('回退路径仍是内置阅读器') : bad('回退路径没渲染 iframe')
 
+  // ---- 原生渲染（D 方案，用户 2026-11-28）：整份 PDF 交给浏览器内嵌阅读器 ----
   store.pdfRaster = true
+  store.pdfNative = true
+  store.pdfUrl = 'blob:native'
+  store.pdfPages = 3
+  store.pdfViewPage = 2
+  const nativeHtml = render()
+  const nativeChecks = [
+    ['原生分支渲染 iframe 指向整份 PDF', /<iframe/.test(nativeHtml) && nativeHtml.includes('blob:native')],
+    ['原生分支按当前页给 #page 片段', nativeHtml.includes('#page=2')],
+    ['原生分支不逐页出图（不再栅格化）', !/<img /.test(nativeHtml)],
+    ['原生分支也吃反色（同一套 filter）', (() => {
+      const at = src.indexOf('if (store.pdfNative === true) {')
+      const end = src.indexOf('if (!store.pdfRaster) {')
+      return at > 0 && end > at && src.slice(at, end).includes("filter: 'invert(1) hue-rotate(180deg)'")
+    })()],
+    ['原生分支排在「取图失败回退」之前（开关优先）',
+      src.indexOf('if (store.pdfNative === true) {') > 0 &&
+        src.indexOf('if (store.pdfNative === true) {') < src.indexOf("if (!store.pdfRaster) {")],
+    ['页码变化会重建 iframe（否则 #page 片段不重载）', src.includes("key: 'native-' + nativePage + '-' + store.pdfRev")],
+    ['原生模式没有逐页 DOM：焦点页落进 pdfViewPage 再由 #page 代劳',
+      src.includes('patch({ pdfViewPage: store.pdfFocusPage })')],
+    ['原生模式切到没取过 blob 的 PDF 会自己补取（否则一直卡在「正在打开…」）', (() => {
+      const at = src.indexOf('React.useEffect(function () {', src.indexOf('function PdfPane'))
+      const blobAt = src.indexOf('if (!store.pdfRel || store.pdfUrl) return', src.indexOf('function PdfPane'))
+      return blobAt > 0 && src.slice(blobAt, blobAt + 120).includes('loadPdfBlob()')
+    })()],
+    ['重编译后原生模式换新 blob（不然读到的还是上一版 PDF）', (() => {
+      const at = src.indexOf('if (!raster || state.pdfNative === true) {')
+      const end = src.indexOf('return undefined', at)
+      return at > 0 && end > at && src.slice(at, end).includes('loadPdfBlob()')
+    })()]
+  ]
+  for (const [label, passed] of nativeChecks) passed ? ok(label) : bad(label)
+
+  store.pdfNative = false
+  store.pdfViewPage = 1
   store.pdfUrl = ''
+
+  const nativePrefChecks = [
+    ['PDF 工具栏有「原生渲染」按钮（接 togglePdfNative）',
+      src.includes("className: 'ml-pdf-native-btn'") && src.includes('onClick: function () { togglePdfNative() }')],
+    ['原生渲染是这台机器的偏好（存 localStorage，不进会话分片）',
+      /pdfNative: state.pdfNative === true,/.test(src) &&
+        /pdfNative: saved.pdfNative === true,/.test(src) &&
+        bundle.__SESSION_FIELDS.indexOf('pdfNative') < 0],
+    ['原生渲染默认关（不影响现有观感）', /pdfNative: false,/.test(src)],
+    ['开关只翻 pdfNative，不碰 pdfRaster（取图失败的回退标志别混用）', (() => {
+      const before = store.pdfRaster
+      store.pdfUrl = 'blob:x'
+      const on = bundle.__togglePdfNative()
+      const mid = store.pdfRaster
+      const off = bundle.__togglePdfNative()
+      const after = store.pdfRaster
+      return on === true && off === false && mid === before && after === before && store.pdfNative === false
+    })()]
+  ]
+  for (const [label, passed] of nativePrefChecks) passed ? ok(label) : bad(label)
+  store.pdfUrl = ''
+
+  store.pdfRaster = true
   store.pdfPages = 0
   store.pdfRel = ''
   store.pdfRoot = ''
@@ -1208,7 +1267,7 @@ try {
   await sync()
   ok('没变化就不动', store.tabs[0].text === 'new content from the LLM')
 
-  // 标签有未保存改动 → 只提醒，绝不覆盖
+  // 标签有未保存改动 → 用户 2026-11-28 要求：**照样同步刷进来**（不再只提醒不覆盖）
   // 注意：v1.1.7 起「脏」是以**内容**为准（内容 ≠ 上次读到的磁盘全文）。
   // 只翻 dirty 标志不动内容＝假脏，会被自检抹掉 —— 所以这里必须真的改内容。
   store.tabs[0].text = 'new content from the LLM + my own edit'
@@ -1217,8 +1276,11 @@ try {
   mtime = 3
   await sync()
   await sync()
-  ok('脏标签不被外部改动覆盖', store.tabs[0].text === 'new content from the LLM + my own edit')
-  ok('脏标签给出红色提醒', String(store.notice).includes('未保存') && store.noticeOk === false)
+  ok('脏标签也被外部改动同步刷新（大模型改完编辑区必定跟上）',
+    store.tabs[0].text === 'LLM wrote again' && store.tabs[0].dirty === false)
+  ok('不再弹「磁盘已被别的程序改过 / 未保存改动」的红字',
+    store.noticeOk === true && !String(store.notice).includes('未保存')
+    && !String(store.notice).includes('别的程序改过'))
 
   // PDF 被（大模型）重新编译 → 自动换图
   pdfMtime = 102
@@ -2408,8 +2470,10 @@ try {
         /return normalizeEol\(tab\.text\) !== normalizeEol\(base\)/.test(src)],
     ['保存入口先看内容（假脏直接抹掉，不去写盘）',
       /if \(!tab \|\| !tabHasUnsavedChanges\(tab\)\) \{[\s\S]{0,120}?setTab\(id, \{ dirty: false \}\)/.test(src)],
-    ['同步的「脏标签」分支也走内容判定（假脏不再挡住同步）',
-      /if \(tabHasUnsavedChanges\(tab\)\) \{/.test(src) && /if \(tab\.dirty && !tabHasUnsavedChanges\(tab\)\) setTab/.test(src)],
+    ['同步不再因「有未保存改动」早退（用户 2026-11-28：大模型改完必须刷进来）',
+      /if \(tab\.dirty && !tabHasUnsavedChanges\(tab\)\) setTab/.test(src) &&
+        !/warnDirty\(/.test(src) &&
+        /if \(tab\.dirty\) setTab\(tab\.id, \{ dirty: false \}\)[\s\S]{0,160}?pending\.push\(reloadTab\(tab\)\)/.test(src)],
     ['自动保存 / 自动编译 / 编译前保存 全部走同一个判定',
       (src.match(/tabHasUnsavedChanges\(/g) || []).length >= 6],
     // 单槽全局预期文本会被别的标签/上一轮残值踩掉 → 按 tab.id 存
@@ -2427,6 +2491,8 @@ try {
     ['编译开始那一刻定格 runMode，之后发的就是它',
       // 中间隔着 job 字面量、busy patch、startCompileProgress、saveTab 链 —— 窗口给到 1500
       /var runMode = normalizeCompileMode\(state\.mode\)[\s\S]{0,1500}?mode: runMode, engine: state\.engine/.test(src)],
+    ['档位只有一个来源：compileActive 不带额外参数，直接读 state.mode',
+      /function compileActive\(\) \{[\s\S]{0,900}?normalizeCompileMode\(state\.mode\)/.test(src) && !/requestedMode/.test(src)],
     ['野值会被就地纠正回界面（不再是「显示无图、实发 full」）',
       /if \(runMode !== state\.mode\) patch\(\{ mode: runMode \}\)/.test(src)],
     ['编译成功提示里带上用的哪种方式',
@@ -2434,8 +2500,8 @@ try {
     ['自动编译走同一个入口（不会另起一套默认值）',
       (function () {
         const at = src.indexOf('function scheduleAutoCompile')
-        const seg = src.slice(at, at + 1400)
-        return /compileActive\(\)/.test(seg) && !/mode: *'full'/.test(seg)
+        const seg = src.slice(at, at + 1600)
+        return /compileActive\(\)/.test(seg) && !/compileActive\(\{/.test(seg) && !/mode: *'full'/.test(seg)
       })()],
     ['tex 的 fabBar 与 PDF 工具栏同一水平线（都是距标签条底边 5px）',
       /fabBar: \{[\s\S]{0,160}?top: 5, right: 14/.test(src)],
@@ -2554,12 +2620,13 @@ try {
       /var force = Boolean\(\(options && options\.force\) \|\| state\.saveConflict\)/.test(src)],
     // 关键：外部同步的「脏标签」分支如果顺手盖 stamps，baseMtime 就永远等于磁盘值、
     // 冲突检测形同虚设 —— 用户的编辑会静默覆盖别人的改动。
-    ['脏标签遇到外部修改时不盖版本戳（否则冲突检测失效）',
+    ['同步刷进来时不盖版本戳（否则保存的冲突检测失效）',
       (() => {
-        // v1.1.7 起这个分支的判据换成内容（tabHasUnsavedChanges），不再看 dirty 标志
-        const from = src.indexOf('if (tabHasUnsavedChanges(tab)) {')
-        const seg = src.slice(from, from + 400)
-        return from > 0 && !/stamps\[tab\.rel\] = stamp/.test(seg)
+        // 2026-11-28 起同步不再按「有没有未保存改动」分叉，一律重读；
+        // 但重读前那一步绝不能顺手把 stamps 盖成对方的 mtime，baseMtime 才判得出冲突。
+        const at = src.indexOf('pending.push(reloadTab(tab))   // 读完由 reloadTab 盖戳')
+        const seg = src.slice(Math.max(0, at - 900), at)
+        return at > 0 && !/stamps\[tab\.rel\] = stamp/.test(seg)
       })()],
     ['覆盖成功后清掉冲突标记', /notice: '已保存 ' \+ tab\.rel[\s\S]{0,120}saveConflict: false/.test(src)],
     ['宿主回的 code 挂到 Error 上（面板才能分辨冲突/占用）',
@@ -3457,6 +3524,389 @@ try {
   bad('投屏讲解测试抛错', String(error.message))
 }
 
+
+
+console.log('36) 智能缩进（tex 右键菜单：按 \\begin/\\end 层级重排选中行行首空白）')
+try {
+  const store = bundle.__store
+  const src = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const indent = bundle.__buildIndentEdits
+  // 与 editorBridge.applyEdits 同样的语义：按「改之前」的坐标、从后往前改
+  const applyAll = (text, edits) => edits.slice().sort((a, b) => b.from - a.from)
+    .reduce((acc, e) => acc.slice(0, e.from) + e.insert + acc.slice(e.to), text)
+
+  const docA = ['\\documentclass{article}', '\\begin{document}', '\\begin{itemize}', '\\item 甲', '\\end{itemize}', '\\end{document}'].join('\n')
+  const wantA = ['\\documentclass{article}', '\\begin{document}', '\\begin{itemize}', '  \\item 甲', '\\end{itemize}', '\\end{document}'].join('\n')
+  const gotA = applyAll(docA, indent(docA, 1, 6))
+  gotA === wantA ? ok('环境里的行缩进一格、\\end 回到外层') : bad('基本缩进不对', JSON.stringify(gotA))
+  indent(docA, 1, 6).length === 1
+    ? ok('只给需要改的行产生 edit（其余行不动）')
+    : bad('产生了多余的 edit', String(indent(docA, 1, 6).length))
+  indent(wantA, 1, 6).length === 0
+    ? ok('已经整齐时不产生 edit（可重复执行）')
+    : bad('整齐的文档仍被改', JSON.stringify(indent(wantA, 1, 6)))
+
+  // 「只处理选中行」：第 3 行自己脏、但只选第 4 行时第 3 行不许被碰到
+  const dirtyA = ['\\begin{document}', '\\begin{itemize}', '      \\item 甲', '   \\end{itemize}', '\\end{document}'].join('\n')
+  const onlyLine4 = indent(dirtyA, 4, 4)
+  onlyLine4.length === 1 && onlyLine4[0].from === dirtyA.indexOf('   \\end{itemize}')
+    ? ok('只改选中的那几行（未选中的脏行不动）')
+    : bad('越界改了未选中的行', JSON.stringify(onlyLine4))
+
+  // 嵌套两层 → 两格；\\begin{document} 不算一层（正文不整体缩进）
+  const docB = ['\\documentclass{article}', '\\begin{document}', '\\begin{center}', '\\begin{tabular}{cc}', 'x & y', '\\end{tabular}', '\\end{center}', '\\end{document}'].join('\n')
+  const wantB = ['\\documentclass{article}', '\\begin{document}', '\\begin{center}', '  \\begin{tabular}{cc}', '    x & y', '  \\end{tabular}', '\\end{center}', '\\end{document}'].join('\n')
+  applyAll(docB, indent(docB, 1, 8)) === wantB
+    ? ok('嵌套按层级递进（document 不算一层）')
+    : bad('嵌套层级不对', JSON.stringify(applyAll(docB, indent(docB, 1, 8))))
+
+  // 整行注释：位置不动、里面的 \\begin 也不算层级
+  const docC = ['\\begin{document}', '\\begin{itemize}', '% \\begin{center}', '\\item a', '\\end{itemize}', '\\end{document}'].join('\n')
+  const wantC = ['\\begin{document}', '\\begin{itemize}', '% \\begin{center}', '  \\item a', '\\end{itemize}', '\\end{document}'].join('\n')
+  applyAll(docC, indent(docC, 1, 6)) === wantC
+    ? ok('整行注释不动，注释里的 \\begin 不计层级')
+    : bad('整行注释处理不对', JSON.stringify(applyAll(docC, indent(docC, 1, 6))))
+
+  // 转义掉的 % 不是注释起点：\\begin{center} 仍然要算一层
+  const docD = ['\\begin{document}', '50\\% \\begin{center}', 'x', '\\end{center}', '\\end{document}'].join('\n')
+  const wantD = ['\\begin{document}', '50\\% \\begin{center}', '  x', '\\end{center}', '\\end{document}'].join('\n')
+  applyAll(docD, indent(docD, 1, 5)) === wantD
+    ? ok('\\% 不当注释（后面的 \\begin 照样算层级）')
+    : bad('转义百分号被当注释', JSON.stringify(applyAll(docD, indent(docD, 1, 5))))
+
+  // 空行 / 纯空白行跳过
+  const docE = ['\\begin{document}', '\\begin{itemize}', '', '   ', '\\item a', '\\end{itemize}', '\\end{document}'].join('\n')
+  const gotE = applyAll(docE, indent(docE, 1, 7))
+  gotE === ['\\begin{document}', '\\begin{itemize}', '', '   ', '  \\item a', '\\end{itemize}', '\\end{document}'].join('\n')
+    ? ok('空行与纯空白行不动')
+    : bad('空行被改了', JSON.stringify(gotE))
+
+  // 一格宽度跟着文档走：文档用 4 空格风格时补 4 个
+  const docF = ['\\begin{document}', '\\begin{itemize}', '    \\item a', '\\item b', '\\end{itemize}', '\\end{document}'].join('\n')
+  const editsF = indent(docF, 1, 6)
+  editsF.length === 1 && editsF[0].insert === '    ' && editsF[0].from === docF.indexOf('\\item b')
+    ? ok('一格宽度跟随文档已有的缩进（4 空格风格补 4 个）')
+    : bad('缩进单位判断不对', JSON.stringify(editsF))
+
+  // 下限 2：文档里只有 1 个空格的行首时，不许把一格算成 1
+  const docH = ['\\begin{document}', '\\begin{itemize}', ' \\item a', '\\end{itemize}', '\\end{document}'].join('\n')
+  const editsH = indent(docH, 1, 5)
+  editsH.length === 1 && editsH[0].insert === '  '
+    ? ok('1 空格的行首不算一格（下限 2）')
+    : bad('下限没生效', JSON.stringify(editsH))
+
+  // 一行里自己闭合的环境不影响下一行
+  const docG = ['\\begin{document}', '\\begin{center}x\\end{center}', 'y', '\\end{document}'].join('\n')
+  applyAll(docG, indent(docG, 1, 4)) === docG
+    ? ok('单行自闭合环境不影响下一行层级')
+    : bad('单行环境算错了', JSON.stringify(applyAll(docG, indent(docG, 1, 4))))
+
+  // 右键菜单接线：只加了一项，原有项一个不少
+  const menuBlock = (() => {
+    const at = src.indexOf('var CONTEXT_ITEMS = [')
+    return at < 0 ? '' : src.slice(at, at + 1200)
+  })()
+  const itemKeys = ['undo', 'redo', 'cut', 'copy', 'paste', 'selectAll', 'send', 'locate']
+  const wiring = [
+    ['右键菜单有「智能缩进」一项', menuBlock.includes("{ key: 'indent', label: '智能缩进', action: 'indent' }")],
+    ['原有右键项一个不少', itemKeys.every((k) => menuBlock.includes("key: '" + k + "'"))],
+    ['智能缩进排在「发送选中内容」之后、分隔线之前',
+      menuBlock.indexOf("key: 'indent'") > menuBlock.indexOf("key: 'send'")
+      && menuBlock.indexOf("key: 'indent'") < menuBlock.indexOf("key: 'sep3'")],
+    ['菜单点击分派到 indentSelection（不走 editorBridge.run）',
+      src.includes("if (item.action === 'indent') { indentSelection(); return }")],
+    ['纯函数与动作都已导出（自测可驱动）',
+      typeof bundle.__buildIndentEdits === 'function' && typeof bundle.__indentSelection === 'function'],
+    ['没有改注释功能的实现（buildCommentEdits 原样）',
+      /function buildCommentEdits\(text, fromLine, toLine\) \{[\s\S]{0,900}?var uncomment = targets\.every/.test(src)]
+  ]
+  for (const [label, passed] of wiring) passed ? ok(label) : bad(label)
+
+  // 动作层：没有可改的行 → 明确提示；编辑器没就绪 → 明说（不静默失败）
+  const bridge = bundle.__editorBridge
+  const savedSelection = bridge.selection
+  const savedApply = bridge.applyEdits
+  bridge.selection = () => ({ fromLine: 1, toLine: 6 })
+  store.tabs = [{ id: 'indent-t1', rel: 'a.tex', root: 'E:\proj-indent', text: wantA }]
+  store.activeId = 'indent-t1'
+  store.notice = ''
+  bundle.__indentSelection()
+  String(store.notice) === '缩进已经是整齐的'
+    ? ok('已经整齐时给出提示（不假装改过）')
+    : bad('整齐时提示不对', String(store.notice))
+  store.tabs = [{ id: 'indent-t1', rel: 'a.tex', root: 'E:\proj-indent', text: docA }]
+  bridge.applyEdits = null
+  store.notice = ''
+  bundle.__indentSelection()
+  String(store.notice).includes('编辑器还没就绪')
+    ? ok('编辑器未就绪时说清楚（不静默）')
+    : bad('未就绪时没提示', String(store.notice))
+  bridge.selection = savedSelection
+  bridge.applyEdits = savedApply
+
+  store.tabs = []
+  store.activeId = null
+  store.notice = ''
+} catch (error) {
+  bad('智能缩进测试抛错', String(error.message))
+}
+
+
+console.log('37) 智能缩进·扩展（列表 \item 续行 / Tab·Shift+Tab / 表格 & 对齐 / 整理全文）')
+try {
+  const store = bundle.__store
+  const src = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const structured = bundle.__buildStructuredIndentEdits
+  const tabIndent = bundle.__buildTabIndentEdits
+  const tableAlign = bundle.__buildTableAlignEdits
+  const findTable = bundle.__findTableBlock
+  const widthOf = bundle.__displayWidth
+  const applyAll = (text, edits) => edits.slice().sort((a, b) => b.from - a.from)
+    .reduce((acc, e) => acc.slice(0, e.from) + e.insert + acc.slice(e.to), text)
+
+  // --- \item 续行 ---
+  const listDoc = ['\\begin{document}', '\\begin{itemize}', '\\item 甲', '续行一', '\\item 乙', '\\end{itemize}', '\\end{document}'].join('\n')
+  const listWant = ['\\begin{document}', '\\begin{itemize}', '  \\item 甲', '    续行一', '  \\item 乙', '\\end{itemize}', '\\end{document}'].join('\n')
+  applyAll(listDoc, structured(listDoc, 1, 7)) === listWant
+    ? ok('列表里 \\item 下的续行多缩进一格')
+    : bad('\\item 续行缩进不对', JSON.stringify(applyAll(listDoc, structured(listDoc, 1, 7))))
+
+  const enumDoc = ['\\begin{enumerate}', '\\item a', 'b', '\\end{enumerate}'].join('\n')
+  const enumWant = ['\\begin{enumerate}', '  \\item a', '    b', '\\end{enumerate}'].join('\n')
+  applyAll(enumDoc, structured(enumDoc, 1, 4)) === enumWant
+    ? ok('enumerate / description 同样按列表处理')
+    : bad('其它列表环境没跟上', JSON.stringify(applyAll(enumDoc, structured(enumDoc, 1, 4))))
+
+  const nestedList = ['\\begin{itemize}', '\\item a', '\\begin{itemize}', '\\item b', 'c', '\\end{itemize}', '\\end{itemize}'].join('\n')
+  applyAll(nestedList, structured(nestedList, 1, 7))
+    === ['\\begin{itemize}', '  \\item a', '  \\begin{itemize}', '    \\item b', '      c', '  \\end{itemize}', '\\end{itemize}'].join('\n')
+    ? ok('列表套列表：续行层级跟着里层走')
+    : bad('嵌套列表层级不对', JSON.stringify(applyAll(nestedList, structured(nestedList, 1, 7))))
+
+  const nonList = ['\\begin{center}', 'x', '\\end{center}'].join('\n')
+  applyAll(nonList, structured(nonList, 1, 3)) === ['\\begin{center}', '  x', '\\end{center}'].join('\n')
+    ? ok('非列表环境不加 \\item 那层')
+    : bad('非列表被多缩进', JSON.stringify(applyAll(nonList, structured(nonList, 1, 3))))
+
+  structured(listWant, 1, 7).length === 0
+    ? ok('扩展缩进可重复执行（整齐时无 edit）')
+    : bad('整齐的列表仍被改', JSON.stringify(structured(listWant, 1, 7)))
+
+  // --- Tab / Shift+Tab ---
+  const tabDoc = ['a', 'b', '  c'].join('\n')
+  applyAll(tabDoc, tabIndent(tabDoc, 1, 3, false)) === '  a\n  b\n    c'
+    ? ok('Tab：选中行整块加一格')
+    : bad('Tab 加缩进不对', JSON.stringify(applyAll(tabDoc, tabIndent(tabDoc, 1, 3, false))))
+
+  const outDoc = ['    a', '  b', 'c'].join('\n')
+  applyAll(outDoc, tabIndent(outDoc, 1, 3, true)) === '  a\nb\nc'
+    ? ok('Shift+Tab：每行去掉一格（不足一格的全去）')
+    : bad('Shift+Tab 减缩进不对', JSON.stringify(applyAll(outDoc, tabIndent(outDoc, 1, 3, true))))
+
+  const blankDoc = ['a', '', '   ', 'b'].join('\n')
+  tabIndent(blankDoc, 1, 4, false).length === 2
+    ? ok('Tab 跳过空行与纯空白行')
+    : bad('空行也被插了缩进', JSON.stringify(tabIndent(blankDoc, 1, 4, false)))
+
+  tabIndent('c', 1, 1, true).length === 0
+    ? ok('没有缩进时 Shift+Tab 不产生 edit')
+    : bad('无缩进也产生了 edit', JSON.stringify(tabIndent('c', 1, 1, true)))
+
+  tabIndent('   x', 1, 1, true)[0].insert === '' && tabIndent('   x', 1, 1, true)[0].to === 3
+    ? ok('半个缩进（3 空格）减缩进时整段去掉')
+    : bad('部分缩进没减干净', JSON.stringify(tabIndent('   x', 1, 1, true)))
+
+  // --- 表格 & 对齐 ---
+  widthOf('ab') === 2 && widthOf('中文') === 4
+    ? ok('显示宽度：全角算两列')
+    : bad('显示宽度算错', String(widthOf('中文')))
+
+  const tableDoc = [
+    '\\begin{tabular}{ll}',
+    '姓名 & 科目 \\\\',
+    '张三 & 数学 \\\\',
+    'a & bb \\\\',
+    '\\end{tabular}'
+  ].join('\n')
+  const tableOut = applyAll(tableDoc, tableAlign(tableDoc, 1, 5))
+  tableOut === [
+    '\\begin{tabular}{ll}',
+    '姓名 & 科目 \\\\',
+    '张三 & 数学 \\\\',
+    'a    & bb   \\\\',
+    '\\end{tabular}'
+  ].join('\n')
+    ? ok('表格按显示宽度把 & 对齐成列')
+    : bad('表格对齐结果不对', JSON.stringify(tableOut))
+
+  const tailDoc = ['\\begin{tabular}{ll}', 'a & b \\\\[2pt] % 注', '\\end{tabular}'].join('\n')
+  applyAll(tailDoc, tableAlign(tailDoc, 1, 3)) === tailDoc
+    ? ok('行尾 \\\\[2pt] 与行尾注释原样保留')
+    : bad('行尾尾巴被改坏了', JSON.stringify(applyAll(tailDoc, tableAlign(tailDoc, 1, 3))))
+
+  const multiDoc = ['\\begin{tabular}{ll}', '\\multicolumn{2}{c}{标题} \\\\', 'a & b \\\\', '\\end{tabular}'].join('\n')
+  tableAlign(multiDoc, 2, 3).every((e) => e.from >= multiDoc.indexOf('a & b'))
+    ? ok('\\multicolumn 行不参与对齐（结构不同，硬排会歪）')
+    : bad('\\multicolumn 行被改了', JSON.stringify(tableAlign(multiDoc, 2, 3)))
+
+  tableAlign('a & b', 1, 1).length === 0
+    ? ok('不在表格里时对齐不产生 edit')
+    : bad('表格外也改了', JSON.stringify(tableAlign('a & b', 1, 1)))
+
+  const tb = findTable(['\\begin{tabular}{cc}', 'a & b', '\\end{tabular}'], 2)
+  tb && tb.env === 'tabular'
+    ? ok('findTableBlock 认出光标所在的表格环境')
+    : bad('没认出表格环境', JSON.stringify(tb))
+
+  findTable(['\\begin{tabular}{cc}', 'a & b', '\\end{tabular}', 'x'], 4) === null
+    ? ok('出了 \\end{tabular} 就不算在表格里')
+    : bad('表格外仍被判成表格', JSON.stringify(findTable(['\\begin{tabular}{cc}', 'a & b', '\\end{tabular}', 'x'], 4)))
+
+  const selfClose = ['\\begin{tabular}{ll}', 'a & b \\\\', '\\end{tabular}'].join('\n')
+  tableAlign(selfClose, 1, 3).every((e) => e.insert.indexOf('a') >= 0)
+    ? ok('只给表格里的数据行产生 edit（\\begin/\\end 不动）')
+    : bad('把表格头尾也改了', JSON.stringify(tableAlign(selfClose, 1, 3)))
+
+  // --- 整理全文 ---
+  const wholeDoc = ['\\begin{document}', '\\begin{itemize}', '\\item a', 'b', '\\end{itemize}', '\\end{document}'].join('\n')
+  const wholeWant = ['\\begin{document}', '\\begin{itemize}', '  \\item a', '    b', '\\end{itemize}', '\\end{document}'].join('\n')
+  applyAll(wholeDoc, structured(wholeDoc, 1, 6)) === wholeWant
+    ? ok('整理全文：整篇按环境+列表重排')
+    : bad('整理全文结果不对', JSON.stringify(applyAll(wholeDoc, structured(wholeDoc, 1, 6))))
+
+  // --- 右键菜单与接线 ---
+  const menuBlock = (() => {
+    const at = src.indexOf('var CONTEXT_ITEMS = [')
+    return at < 0 ? '' : src.slice(at, at + 1200)
+  })()
+  const allKeys = ['undo', 'redo', 'cut', 'copy', 'paste', 'selectAll', 'send', 'locate', 'indent', 'indent-all', 'align-table']
+  const missing = allKeys.filter((k) => !menuBlock.includes("key: '" + k + "'"))
+  missing.length === 0 && menuBlock.length > 0
+    ? ok('右键菜单：原有项一个不少，新加三项都在 1200 字符窗口内')
+    : bad('菜单项丢了或被挤出窗口', JSON.stringify(missing))
+
+  // 缩进系列与「发送选中内容」之间有分隔线（用户 2026-11-28）
+  menuBlock.indexOf("key: 'send'") < menuBlock.indexOf("key: 'sep2b'")
+    && menuBlock.indexOf("key: 'sep2b'") < menuBlock.indexOf("key: 'indent'")
+    ? ok('右键菜单：缩进系列排在「发送选中内容」之后的分隔线下面')
+    : bad('缩进系列没和发送项隔开')
+
+  // tex 右上角悬浮块里要有这两颗 logo 按钮（用户 2026-11-28）
+  const hasIndentAllFab = /className: 'ml-indent-all-fab'[\s\S]{0,240}?indentWholeDocument\(\)/.test(src)
+  const hasAlignTableFab = /className: 'ml-align-table-fab'[\s\S]{0,240}?alignTableSelection\(\)/.test(src)
+  hasIndentAllFab
+    ? ok('tex 悬浮块有「整理全文缩进」图标（点击调 indentWholeDocument）')
+    : bad('整理全文缩进图标没接好')
+  hasAlignTableFab
+    ? ok('tex 悬浮块有「表格 & 对齐」图标（点击调 alignTableSelection）')
+    : bad('表格 & 对齐图标没接好')
+
+  const barAt = src.indexOf("className: 'ml-fab-bar'")
+  const barSeg = barAt < 0 ? '' : src.slice(barAt, barAt + 12000)
+  barSeg.indexOf("className: 'ml-projsearch-fab'") < barSeg.indexOf("className: 'ml-indent-all-fab'")
+    && barSeg.indexOf("className: 'ml-indent-all-fab'") < barSeg.indexOf("className: 'ml-align-table-fab'")
+    ? ok('两颗新图标追加在全项目搜索之后（不动原有顺序）')
+    : bad('新图标位置不对')
+
+  const hasIndentTitle = src.indexOf("title: '整理全文缩进（按 LaTeX 环境层级重排）'") >= 0
+  const hasAlignTitle = src.indexOf("title: '表格 & 对齐（tabular / tabularx 按列对齐）'") >= 0
+  hasIndentTitle && hasAlignTitle
+    ? ok('两颗新图标都有可读提示（title）')
+    : bad('新图标缺 title')
+
+  // 真渲染一次工作台：两颗新图标必须在毛玻璃悬浮块 div 里面（不能掉到块外面）
+  const barStore = bundle.__store
+  const savedBarTabs = barStore.tabs
+  const savedBarActive = barStore.activeId
+  const savedBarView = barStore.view
+  const savedBarSearch = barStore.searchOpen
+  const savedBarProj = barStore.projSearchOpen
+  barStore.tabs = [{ id: 'indent-t4', rel: 'a.tex', name: 'a.tex', root: 'E:\\proj-indent', text: 'a' }]
+  barStore.activeId = 'indent-t4'
+  barStore.view = 'workbench'
+  barStore.searchOpen = false
+  barStore.projSearchOpen = false
+  const workbenchHtml = ReactDOMServer.renderToStaticMarkup(React.createElement(slot.component, {}))
+  const wbBarAt = workbenchHtml.indexOf('ml-fab-bar')
+  let barEnd = -1
+  if (wbBarAt >= 0) {
+    const start = workbenchHtml.lastIndexOf('<div', wbBarAt)
+    let depth = 0
+    let cursor = start
+    while (cursor >= 0 && cursor < workbenchHtml.length) {
+      const open = workbenchHtml.indexOf('<div', cursor)
+      const close = workbenchHtml.indexOf('</div>', cursor)
+      if (close < 0) break
+      if (open >= 0 && open < close) { depth += 1; cursor = open + 4 } else {
+        depth -= 1
+        cursor = close + 6
+        if (depth === 0) { barEnd = close; break }
+      }
+    }
+  }
+  const inBar = (cls) => wbBarAt >= 0 && barEnd > wbBarAt
+    && workbenchHtml.indexOf(cls) > wbBarAt && workbenchHtml.indexOf(cls) < barEnd
+  inBar('ml-indent-all-fab') && inBar('ml-align-table-fab')
+    ? ok('两颗新图标真渲染在毛玻璃悬浮块内部（渲染树验证，不是只看源码）')
+    : bad('新图标渲染到了悬浮块外面', 'barAt=' + wbBarAt + ' barEnd=' + barEnd)
+
+  barStore.tabs = savedBarTabs
+  barStore.activeId = savedBarActive
+  barStore.view = savedBarView
+  barStore.searchOpen = savedBarSearch
+  barStore.projSearchOpen = savedBarProj
+
+  src.includes("if (item.action === 'indentAll') { indentWholeDocument(); return }")
+    && src.includes("if (item.action === 'alignTable') { alignTableSelection(); return }")
+    ? ok('菜单点击分派到新增的两个动作')
+    : bad('新菜单项没接线')
+
+  src.includes("indentHost.addEventListener('keydown', onIndentKey, true)")
+    && src.includes("indentHost.removeEventListener('keydown', onIndentKey, true)")
+    ? ok('CodeMirror 编辑区挂上 Tab 监听（并且卸载时摘掉）')
+    : bad('Tab 监听没接好')
+
+  src.includes('buildTabIndentEdits(tab.text,') && src.includes('event.shiftKey')
+    ? ok('回退编辑器（textarea）也认 Shift+Tab')
+    : bad('回退编辑器没接 Shift+Tab')
+
+  typeof bundle.__buildStructuredIndentEdits === 'function'
+    && typeof bundle.__buildTabIndentEdits === 'function'
+    && typeof bundle.__buildTableAlignEdits === 'function'
+    && typeof bundle.__applyIndentKey === 'function'
+    ? ok('新增纯函数都已导出（自测可驱动）')
+    : bad('导出缺失')
+
+  // --- 动作层：提示语 ---
+  const bridge = bundle.__editorBridge
+  const savedSelection = bridge.selection
+  const savedApply = bridge.applyEdits
+  store.tabs = [{ id: 'indent-t2', rel: 'a.tex', root: 'E:\\proj-indent', text: 'a & b' }]
+  store.activeId = 'indent-t2'
+  store.notice = ''
+  bundle.__alignTableSelection()
+  String(store.notice).includes('先把光标放进表格')
+    ? ok('不在表格里点「表格 & 对齐」会说清楚')
+    : bad('表格外没提示', String(store.notice))
+
+  bridge.selection = () => ({ fromLine: 1, toLine: 1 })
+  bridge.applyEdits = (edits) => { bridge.__lastEdits = edits }
+  bridge.__lastEdits = null
+  store.tabs = [{ id: 'indent-t3', rel: 'a.tex', root: 'E:\\proj-indent', text: 'x' }]
+  store.activeId = 'indent-t3'
+  bundle.__applyIndentKey(false)
+  Array.isArray(bridge.__lastEdits) && bridge.__lastEdits.length === 1 && bridge.__lastEdits[0].insert === '  '
+    ? ok('按 Tab 走 applyEdits 加一格')
+    : bad('Tab 动作没走 applyEdits', JSON.stringify(bridge.__lastEdits))
+
+  bridge.selection = savedSelection
+  bridge.applyEdits = savedApply
+  store.tabs = []
+  store.activeId = null
+  store.notice = ''
+} catch (error) {
+  bad('智能缩进·扩展测试抛错', String(error.message))
+}
 
 console.log(failures === 0 ? '\n全部通过' : `\n失败 ${failures} 项`)
 process.exit(failures === 0 ? 0 : 1)
