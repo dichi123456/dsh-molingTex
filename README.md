@@ -17,7 +17,7 @@ github:dichi123456/dsh-molingTex
 ### 指定版本（Release 安装包）
 
 ```
-plugin_manager install_bundle  https://github.com/dichi123456/dsh-molingTex/releases/download/v1.1.9/dsh-plugin-moling-latex-1.1.9.tgz
+plugin_manager install_bundle  https://github.com/dichi123456/dsh-molingTex/releases/download/v1.1.10/dsh-plugin-moling-latex-1.1.10.tgz
 ```
 
 ### 本地目录
@@ -60,6 +60,7 @@ plugin_manager install_bundle  <本仓库本地路径>
   - `Tab` / `Shift+Tab`：选区跨多行时整段加 / 减一级缩进（补全弹窗打开时 Tab 仍然选补全项，不抢）；
   - 右键菜单里缩进这三项与「发送选中内容到对话框」之间有一条**分隔线**；
 - **章节分割线**：`\part` / `\chapter` / `\section` / `\subsection` / `\subsubsection` / `\paragraph` 这些标题行**上沿自动画一条细横线**（首行除外，注释行不算），长文档滚动时一眼看得出章节边界；回退编辑器（内核加载失败时）同样有这条线；
+- **行号与正文严格对齐**（v1.1.10 起）：章节分割线原来靠 `margin-top` 让位，而外边距不计入行高、CodeMirror 量不到，于是从第一个 `\section` 起行号整体比正文高 5px、越往下越明显；现在把这段距离挪进行内 padding（总占位不变，分割线照画），行号列和正文逐行对齐；
 - **章节底色带**：按**最浅一级**章节命令把全文切成若干段（有 `\chapter` 就按章、否则按 `\section`、再否则按 `\part`），相邻段**四档底色循环**（蓝 / 绿 / 琥珀 / 紫，透明度 0.04–0.05）—— 只够分开相邻章节，不压字、不抢眼，深浅主题下都不发灰；第一个章节之前的部分不着色。回退编辑器同款；
 - **LaTeX 自动补全**（边打边弹，`Ctrl+Space` 手动唤出，`Tab` / `Enter` 选中，带占位符的项按 `Tab` 逐个跳字段）：
   - `\begin{` / `\end{` → 50 个常用环境；`\begin{figure` 会顺手补 `\end{figure}` 并把光标放在中间；

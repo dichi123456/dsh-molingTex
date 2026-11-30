@@ -3010,6 +3010,13 @@ try {
     ? ok('内核主题里有 .cm-section-rule 样式')
     : bad('缺少 .cm-section-rule 主题')
 
+  // 用户 2026-11-29 报「行号和所在行对不齐了」：章节分割线那行给了 margin-top:5px，
+  // margin 在行元素盒子外面、CM 量不到 → 从 \section 那行起行号整体比正文高 5px，越往下越明显。
+  // 面板侧把 margin 归零、同样的 5px 挪进 padding（盒内），总占位不变、观感不变，CM 才量得准。
+  src.includes("'[data-moling=\"1\"] .ml-editor .cm-section-rule{margin-top:0 !important;padding-top:8px !important}'")
+    ? ok('章节分割线的 margin 挪进 padding（行号列不再被顶歪）')
+    : bad('缺少分割线 margin 归零的覆盖规则')
+
   // 章节底色带（用户 2026-11-16「section 预览区底色不同，循环着来…不抢眼」）
   const bandImpl = /function sectionBands\(doc\)/.test(kernelSrc)
     && /function bandIndexOf\(bands, number\)/.test(kernelSrc)
