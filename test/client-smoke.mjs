@@ -4575,5 +4575,163 @@ try {
   bad('PDF 阅读位置记忆测试抛错', String(error.message))
 }
 
+/* ------------------------------------------------------------------ *
+ * 43. 公式实时预览（用户 2026-12-01：「先做公式预览」，不许污染其余功能）
+ * 纯函数 + 源码接线 + 真渲染树断言，不改其它功能的断言。
+ * ------------------------------------------------------------------ */
+try {
+  const { readFileSync } = await import('node:fs')
+  const src = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const b = bundle
+
+  // 1) 导出齐全
+  ;['__maskMathSource', '__collectMathSpans', '__mathSpanAt', '__mathToMarkdown',
+    '__mathSourceLabel', '__toggleMathPreview', '__refreshMathPreview', '__mathPreviewKeydown']
+    .forEach(function (name) {
+      typeof b[name] === 'function' ? ok('公式预览：导出 ' + name) : bad('缺导出 ' + name)
+    })
+
+  // 2) 注释屏蔽：注释里的 $ 不算公式
+  const masked = b.__maskMathSource('a $x$ % $y$\nb $z$')
+  masked.indexOf('$y$') < 0 ? ok('公式预览：注释里的公式被屏蔽') : bad('注释没屏蔽')
+  masked.indexOf('$x$') > 0 ? ok('公式预览：真公式原样保留') : bad('真公式被误伤')
+  b.__maskMathSource('50\\% $a$').indexOf('$a$') > 0
+    ? ok('公式预览：转义的 \\% 不当注释') : bad('转义 % 被当注释')
+
+  // 3) 公式识别
+  const spans = b.__collectMathSpans('x $a+b$ y $$c=d$$ z')
+  spans.length === 2 ? ok('公式预览：行内 + 块级都认出来') : bad('公式识别数量不对', String(spans.length))
+  spans[0] && spans[0].kind === 'inline' ? ok('公式预览：$…$ 判成行内') : bad('行内判定错')
+  spans[1] && spans[1].kind === 'display' ? ok('公式预览：$$…$$ 判成块级') : bad('块级判定错')
+  const envSpans = b.__collectMathSpans('\\begin{equation}a=b\\end{equation}')
+  envSpans.length === 1 && envSpans[0].kind === 'display'
+    ? ok('公式预览：equation 环境认成块级') : bad('equation 环境没认出来')
+  const bracketSpans = b.__collectMathSpans('p \\[x^2\\] q')
+  bracketSpans.length === 1 && bracketSpans[0].kind === 'display'
+    ? ok('公式预览：\\[ … \\] 认成块级') : bad('\\[ \\] 没认出来')
+
+  // 4) 光标落在公式里才取 span
+  const srcText = 'aa $x$ bb $$y$$ cc'
+  const inAt = srcText.indexOf('$x$') + 2
+  b.__mathSpanAt(srcText, inAt) ? ok('公式预览：光标在公式里能取到 span') : bad('取不到 span')
+  b.__mathSpanAt(srcText, 0) === null ? ok('公式预览：光标在正文里没有 span') : bad('正文里误报公式')
+
+  // 5) 转 markdown
+  const md = b.__mathToMarkdown({ src: '\\label{a} x=1', kind: 'display' })
+  md.indexOf('\\label') < 0 ? ok('公式预览：\\label 被剥掉') : bad('label 没剥')
+  md.indexOf('$$\n') === 0 && md.slice(-3) === '\n$$'
+    ? ok('公式预览：块级用换行包夹（micromark 只认行首的两美元围栏，同行会渲染报错）')
+    : bad('块级包装错', JSON.stringify(md.slice(0, 12)))
+  b.__mathToMarkdown({ src: 'y', kind: 'inline' }) === '$y$'
+    ? ok('公式预览：行内包成 $…$') : bad('行内包装错')
+  const alignSpan = b.__collectMathSpans('\\\\begin{align}a&=b\\\\end{align}')[0]
+  const aligned = alignSpan ? b.__mathToMarkdown(alignSpan) : ''
+  aligned.indexOf('aligned') > 0 ? ok('公式预览：align 改写成 aligned') : bad('align 没改写', aligned.slice(0, 120))
+  ;/^\$\$\n[\s\S]*\n\$\$/.test(aligned) ? ok('公式预览：aligned 也是换行包夹') : bad('aligned 围栏不在独立行')
+  aligned.indexOf('$$\\begin') < 0 ? ok('公式预览：不再产出两美元紧贴 begin 的写法') : bad('还是同行围栏')
+  const eqMd = b.__mathToMarkdown({ src: '\\begin{equation}\n\\begin{aligned}a&=b\n\\end{aligned}\n\\end{equation}', kind: 'display' })
+  eqMd.indexOf('equation') < 0 && eqMd.indexOf('aligned') > 0
+    ? ok('公式预览：equation 外壳被剥掉（不再生成空编号容器）') : bad('equation 外壳还在', eqMd.slice(0, 80))
+
+  // 6) 原文标签
+  b.__mathSourceLabel('$$x$$') === 'x' ? ok('公式预览：卡片原文剥掉 $$') : bad('原文没剥 $$')
+
+  // 7) 开关与 Esc
+  const st = b.__store
+  const savedOpen = st.mathPreviewOpen
+  const savedSrc = st.mathPreviewSrc
+  b.__toggleMathPreview() === true ? ok('公式预览：开关打开返回 true') : bad('开关打开没返回 true')
+  b.__toggleMathPreview() === false ? ok('公式预览：再点一次关掉') : bad('开关关不掉')
+  st.mathPreviewSrc = '$$x$$'
+  st.mathPreviewOpen = true
+  b.__mathPreviewKeydown({ key: 'Escape' }) === true ? ok('公式预览：Esc 收起卡片') : bad('Esc 没收起')
+  st.mathPreviewSrc === '' ? ok('公式预览：Esc 后卡片清空') : bad('Esc 后卡片还在')
+  b.__mathPreviewKeydown({ key: 'Enter' }) === false ? ok('公式预览：别的键不拦') : bad('误拦别的键')
+  st.mathPreviewOpen = savedOpen
+  st.mathPreviewSrc = savedSrc
+
+  // 8) 源码接线：不与既有东西重名、不破坏既有逻辑
+  !/^\s*var MATH_ENVS = \[/m.test(src)
+    ? ok('公式预览：没占用词法着色用的 MATH_ENVS 名字') : bad('MATH_ENVS 被覆盖')
+  src.includes('var MATH_PREVIEW_ENVS = [') ? ok('公式预览：环境名表叫 MATH_PREVIEW_ENVS') : bad('环境名表缺')
+  src.includes("className: 'ml-math-fab'") ? ok('公式预览：悬浮块里有 Σ 按钮') : bad('缺 Σ 按钮')
+  src.includes('h(MathPreviewPanel, { store: store })') ? ok('公式预览：卡片挂进了编辑区') : bad('卡片没挂上')
+  src.includes('editorBridge.cursorOffset = function') ? ok('公式预览：借 editorBridge.cursorOffset 拿光标') : bad('没有 cursorOffset')
+  src.includes("editorBridge.cursorOffset = null") ? ok('公式预览：卸载时清掉 cursorOffset') : bad('cursorOffset 没清理')
+  src.includes('view.dom.addEventListener(\'keyup\', onMathMove, true)')
+    ? ok('公式预览：光标一动就刷新（独立监听）') : bad('没有光标监听')
+  src.includes('view.dom.removeEventListener(\'keyup\', mathMoveRef.current, true)')
+    ? ok('公式预览：监听卸载时摘掉') : bad('监听没摘')
+  // 既有三个 bridge 方法一个字都没被改
+  src.includes('editorBridge.selection = function () { return kernel.getSelection(view) }')
+    ? ok('公式预览：没动 editorBridge.selection') : bad('selection 被改')
+  src.includes("if (item.action === 'indentAll') { indentWholeDocument(); return }")
+    ? ok('公式预览：没动右键分派') : bad('右键分派被改')
+
+  // 9) 真渲染：Σ 按钮在悬浮块内、卡片在编辑区里
+  const rStore = b.__store
+  const savedR = {
+    view: rStore.view, root: rStore.root, tabs: rStore.tabs, activeId: rStore.activeId,
+    mathPreviewSrc: rStore.mathPreviewSrc, mathPreviewOpen: rStore.mathPreviewOpen
+  }
+  rStore.view = 'workbench'
+  rStore.root = 'E:/proj-math'
+  rStore.tabs = [{ id: 'math-t1', rel: 'm.tex', name: 'm.tex', root: 'E:/proj-math', text: '$x$', dirty: false }]
+  rStore.activeId = 'math-t1'
+  rStore.mathPreviewOpen = true
+  rStore.mathPreviewSrc = '$$x^2$$'
+  const mHtml = ReactDOMServer.renderToStaticMarkup(React.createElement(slot.component, {}))
+  const mBarAt = mHtml.indexOf('ml-fab-bar')
+  let mBarEnd = -1
+  if (mBarAt >= 0) {
+    let depth = 0
+    let cursor = mHtml.lastIndexOf('<div', mBarAt)
+    while (cursor >= 0 && cursor < mHtml.length) {
+      const open = mHtml.indexOf('<div', cursor)
+      const close = mHtml.indexOf('</div>', cursor)
+      if (close < 0) break
+      if (open >= 0 && open < close) { depth += 1; cursor = open + 4 } else {
+        depth -= 1
+        cursor = close + 6
+        if (depth === 0) { mBarEnd = close; break }
+      }
+    }
+  }
+  mBarAt >= 0 && mBarEnd > mBarAt && mHtml.indexOf('ml-math-fab') > mBarAt && mHtml.indexOf('ml-math-fab') < mBarEnd
+    ? ok('公式预览：Σ 按钮真渲染在悬浮块内部（渲染树验证）')
+    : bad('Σ 按钮渲染到了悬浮块外面', 'barAt=' + mBarAt + ' barEnd=' + mBarEnd)
+  mHtml.indexOf('ml-math-panel') > 0 ? ok('公式预览：卡片真渲染出来了') : bad('卡片没渲染')
+  mHtml.indexOf('ml-math-body') > 0 ? ok('公式预览：卡片有正文区') : bad('卡片没正文区')
+  mHtml.indexOf('ml-math-src') < 0 && !src.includes('S.mathSrc')
+    ? ok('公式预览：卡片里不再显示源码那一行') : bad('源码行还在')
+  ;/mathPanel: \{[\s\S]{0,900}?blur\(18px\)/.test(src) && src.includes("+ ' 62%, transparent)'")
+    ? ok('公式预览：卡片保持真毛玻璃（不靠实底压字）') : bad('卡片被做成实底了')
+  ;/mathBody: \{[\s\S]{0,260}?fontSize: 7,/.test(src)
+    ? ok('公式预览：字号 7') : bad('字号没调')
+  ;/mathPanel: \{[\s\S]{0,700}?left: '50%'[\s\S]{0,120}?bottom: 8[\s\S]{0,160}?transform: 'translateX\(-50%\)'/.test(src)
+    ? ok('公式预览：卡片贴底、水平居中') : bad('卡片没居中')
+  ;/mathPanel: \{[\s\S]{0,900}?width: 'max-content'[\s\S]{0,160}?maxWidth: 'calc\(100% - 20px\)'/.test(src)
+    ? ok('公式预览：宽度=max-content（宽窗就公式宽）、超宽时跟 tex 容器') : bad('宽度没自适应')
+  src.includes('[data-moling="1"] .ml-math-body .katex-display{max-width:100%')
+    ? ok('公式预览：KaTeX 块不会把卡片顶宽') : bad('缺 katex-display 约束')
+
+  rStore.view = savedR.view
+  rStore.root = savedR.root
+  rStore.tabs = savedR.tabs
+  rStore.activeId = savedR.activeId
+  rStore.mathPreviewSrc = savedR.mathPreviewSrc
+  rStore.mathPreviewOpen = savedR.mathPreviewOpen
+
+  // 10) 开关是这台机器的偏好：进 localStorage，不进会话分片
+  src.includes('mathPreviewOpen: state.mathPreviewOpen === true')
+    ? ok('公式预览：开关写进 localStorage') : bad('开关没落盘')
+  src.includes('mathPreviewOpen: saved.mathPreviewOpen === true')
+    ? ok('公式预览：启动时恢复开关') : bad('启动没恢复开关')
+  ;/SESSION_FIELDS = \[[\s\S]{0,900}?\]/.test(src) && !/SESSION_FIELDS = \[[\s\S]{0,900}?'mathPreviewSrc'/.test(src)
+    ? ok('公式预览：卡片内容不进会话分片（跟 pdfJumpOpen 同类）') : bad('卡片内容污染了会话分片')
+} catch (error) {
+  bad('公式实时预览测试抛错', String(error.message))
+}
+
 console.log(failures === 0 ? '\n全部通过' : `\n失败 ${failures} 项`)
 process.exit(failures === 0 ? 0 : 1)
