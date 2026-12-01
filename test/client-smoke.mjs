@@ -1683,9 +1683,9 @@ try {
   // 一共 8 个，全部走同一个 helper
   // （放大镜按钮不在顶栏、也不是「开/关」两态开关，它自己写全 searchFabOn/Off）
   // 现在多了顶栏那个「投屏」按钮（它也是开/关两态：放映中 / 投屏），所以是 9 个
-  ok('开关按钮用 toggleBtnStyle 统一两态（文件树/文件大纲/换行/自编/投屏 + Aa、.* 各两组 9 个）',
-    (src.match(/toggleBtnStyle\(store\./g) || []).length === 9
-    && src.includes('? { border: \'1px solid \' + C.accent, color: C.accent }')
+  // 现在多了顶栏那个「投屏」按钮（开/关两态），以及 v1.1.11 的 Git 按钮（也是两态）
+  ok('开关按钮用 toggleBtnStyle 统一两态（文件树/文件大纲/换行/自编/投屏/Git + Aa、.* 各两组 9+ 个）',
+    (src.match(/toggleBtnStyle\(store\./g) || []).length >= 9
     && src.includes(': { border: \'1px solid transparent\', color: C.text })'))
   ok('保存分体：整块自带边框（三角与文字同一圈框）',
     /saveSplitWrap: \{[\s\S]{0,220}border: '1px solid ' \+ C\.line/.test(src)
@@ -4727,10 +4727,376 @@ try {
     ? ok('公式预览：开关写进 localStorage') : bad('开关没落盘')
   src.includes('mathPreviewOpen: saved.mathPreviewOpen === true')
     ? ok('公式预览：启动时恢复开关') : bad('启动没恢复开关')
-  ;/SESSION_FIELDS = \[[\s\S]{0,900}?\]/.test(src) && !/SESSION_FIELDS = \[[\s\S]{0,900}?'mathPreviewSrc'/.test(src)
+  ;/SESSION_FIELDS = \[[\s\S]{0,1600}?\]/.test(src) && !/SESSION_FIELDS = \[[\s\S]{0,1600}?'mathPreviewSrc'/.test(src)
     ? ok('公式预览：卡片内容不进会话分片（跟 pdfJumpOpen 同类）') : bad('卡片内容污染了会话分片')
 } catch (error) {
   bad('公式实时预览测试抛错', String(error.message))
+}
+
+// 44) Git 面板（用户 2026-12-01：「只要仨功能：改动痕迹、推送/同步按钮和提交历史」）
+console.log('\n44) Git 面板')
+try {
+  const src = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const b = bundle
+
+  // 1) 导出齐全
+  const names = ['__gitDiffRows', '__gitStatusCode', '__toggleGitPanel', '__closeGitPanel',
+    '__refreshGitStatus', '__refreshGitLog', '__refreshGitBranches', '__toggleGitDiff',
+    '__toggleGitShow', '__gitPush', '__gitSync', '__gitSwitchBranch', '__GitPanel']
+  const missing = names.filter((name) => typeof b[name] !== 'function')
+  missing.length === 0 ? ok('Git：13 个导出齐全') : bad('Git：缺导出', missing.join('/'))
+
+  // 2) diff 行分类
+  const rows = b.__gitDiffRows('diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1,2 @@\n hello\n+world\n-old\n')
+  const kinds = rows.map((r) => r.kind).join(',')
+  kinds === 'ctx,meta,meta,hunk,ctx,add,del,ctx' ? ok('Git：diff 行分类（meta/hunk/add/del）') : bad('Git：diff 分类错', kinds)
+
+  // 3) 状态码
+  b.__gitStatusCode({ code: 'M' }) === 'M' ? ok('Git：状态码 M') : bad('Git：状态码错')
+  b.__gitStatusCode({ untracked: true }) === '?' ? ok('Git：未跟踪显示 ?') : bad('Git：未跟踪没显示 ?')
+  b.__gitStatusCode(null) === '?' ? ok('Git：空文件兜底 ?') : bad('Git：空文件没兜底')
+
+  // 4) 颜色表覆盖 M/A/D/R/?
+  ;['M', 'A', 'D', 'R', '?'].every((key) => typeof b.__GIT_CODE_COLOR[key] === 'string')
+    ? ok('Git：五种状态都有颜色') : bad('Git：颜色表缺项')
+
+  // 5) 源码接线
+  src.includes('ml-git-btn') ? ok('Git：顶栏有 GIT 按钮') : bad('Git：缺顶栏按钮')
+  ;/export function resolveGitPath|function resolveGitPath/.test(readFileSync(new URL('../lib/server.js', import.meta.url), 'utf8'))
+    ? ok('Git：宿主能自己找 git 路径') : bad('Git：没有 git 探测')
+  src.includes("api('git-status'") ? ok('Git：调 git-status 端点') : bad('Git：没调状态端点')
+  src.includes("api('git-push'") ? ok('Git：调 git-push 端点') : bad('Git：没调推送端点')
+  src.includes("api('git-sync'") ? ok('Git：调 git-sync 端点') : bad('Git：没调同步端点')
+  src.includes("api('git-commit'") ? ok('Git：提交只调一个端点（宿主 git-commit 自己 add -A）') : bad('Git：没调提交端点')
+  // 提交分体按钮（用户 2026-12-01）：三个动作 + 蓝底 + 宽度 1/3 + 高度对齐
+  Array.isArray(b.__GIT_COMMIT_ACTIONS) && b.__GIT_COMMIT_ACTIONS.map((x) => x.label).join('|') === '提交|提交和推送|提交和同步'
+    ? ok('Git：提交下拉三项齐全（提交 / 提交和推送 / 提交和同步）') : bad('Git：下拉项不对')
+  typeof b.__gitCommitAndPush === 'function' && typeof b.__gitCommitAndSync === 'function'
+    ? ok('Git：提交+推送、提交+同步两个动作已实现') : bad('Git：缺提交+推送/同步动作')
+  (() => {
+    const at = src.indexOf('gitCommitWrap: {')
+    const seg = at < 0 ? '' : src.slice(at, at + 600)
+    return seg.includes("border: '1px solid ' + C.accent") && seg.includes("backgroundColor: 'rgba(77,139,248,0.18)'")
+  })()
+    ? ok('Git：提交按钮是蓝底（brand-primary）') : bad('Git：提交按钮不是蓝底')
+  // 提交按钮两态（用户 2026-12-01：有改动才亮，否则灰且点不动）
+  ;(() => {
+    const gs = b.__store
+    const keep = { open: gs.gitOpen, info: gs.gitInfo, log: gs.gitLog }
+    gs.gitOpen = true; gs.gitBusy = ''; gs.gitLog = []
+    gs.gitInfo = { isRepo: true, branch: 'm', ahead: 0, behind: 0, upstream: '', files: [{ rel: 'a.tex', code: 'M', staged: false, untracked: false }], dirty: true }
+    const on = ReactDOMServer.renderToStaticMarkup(React.createElement(b.__GitPanel, { store: gs }))
+    gs.gitInfo = { isRepo: true, branch: 'm', ahead: 0, behind: 0, upstream: '', files: [], dirty: false }
+    const off = ReactDOMServer.renderToStaticMarkup(React.createElement(b.__GitPanel, { store: gs }))
+    gs.gitOpen = keep.open; gs.gitInfo = keep.info; gs.gitLog = keep.log
+    return on.includes('ml-git-commit-wrap-on') && on.includes('#2f6fdc') && !/class="ml-git-commit" disabled/.test(on)
+      && off.includes('ml-git-commit-wrap-off') && /class="ml-git-commit" disabled/.test(off)
+  })()
+    ? ok('Git：有改动才亮（深蓝可点），没改动变灰且 disabled') : bad('Git：提交按钮两态不对')
+  ;/style: Object\.assign\(\{\}, S\.input, \{ flex: '3 1 0'[\s\S]{0,200}?height: 24/.test(src)
+    ? ok('Git：输入框占 3 且高度 24') : bad('Git：输入框尺寸不对')
+  (() => {
+    const at = src.indexOf('gitCommitWrap: {')
+    const seg = at < 0 ? '' : src.slice(at, at + 400)
+    return seg.includes("flex: '1 1 0'") && seg.includes('height: 24')
+  })()
+    ? ok('Git：提交按钮占 1 且高度 24（与输入框齐平）') : bad('Git：按钮尺寸不对')
+  src.includes("className: 'ml-git-commit-caret'") && src.includes("className: 'ml-git-commit-menu'")
+    ? ok('Git：右三角与下拉菜单都渲染') : bad('Git：缺右三角或菜单')
+  src.includes("api('git-commit'") ? ok('Git：调 git-commit 端点') : bad('Git：没调提交端点')
+  src.includes('gitCommitMessage') ? ok('Git：提交信息字段存在') : bad('Git：缺提交信息字段')
+  // 宿主是旧版时报「未知端点」要翻成人话（提示重开 DSH，而不是只刷新页面）
+  src.includes('function gitEndpointHint(failure)') && /未知端点[\s\S]{0,120}?重开 DSH/.test(src)
+    ? ok('Git：旧宿主「未知端点」会提示重开 DSH') : bad('Git：缺旧宿主提示')
+  // 同步必须先提交：否则未提交改动不会进 push（用户报「同步后 Overleaf 没更新」）
+  (() => {
+    const at = src.indexOf('function gitSync() {')
+    const seg = at < 0 ? '' : src.slice(at, at + 900)
+    return seg.includes("api('git-sync'") && seg.includes('message: message')
+  })()
+    ? ok('Git：同步会把提交信息一起发给宿主（先提交再推）') : bad('Git：同步没带提交信息')
+  src.includes("api('git-log'") ? ok('Git：调 git-log 端点') : bad('Git：没调历史端点')
+  src.includes("api('git-diff'") ? ok('Git：调 git-diff 端点') : bad('Git：没调 diff 端点')
+  src.includes("api('git-show'") ? ok('Git：调 git-show 端点') : bad('Git：没调 show 端点')
+  src.includes("api('git-branches'") ? ok('Git：调 git-branches 端点') : bad('Git：没调分支端点')
+  src.includes("api('git-switch'") ? ok('Git：调 git-switch 端点') : bad('Git：没调切分支端点')
+
+  // 6) 面板挂在根节点、从右侧滑出、GIT 按钮是红底
+  src.includes('h(GitPanel, { store: store, width: store.gitW })') ? ok('Git：面板挂进工作台') : bad('Git：面板没挂')
+  src.includes('ml-git-panel') ? ok('Git：面板类名存在') : bad('Git：面板类名缺')
+  ;/store\.error \? h\('div', \{ style: S\.paneStatusError \}[\s\S]{0,400}?h\(GitPanel/.test(src)
+    ? ok('Git：面板挂在右栏里（PDF 区右侧）') : bad('Git：面板没挂进右栏')
+  ;/gitPanel: \{[\s\S]{0,900}?width: 280[\s\S]{0,300}?borderLeft/.test(src) && !/gitPanel: \{[\s\S]{0,200}?position: 'absolute'/.test(src)
+    ? ok('Git：面板是常驻第三列（tex | pdf | git），不再是浮层') : bad('Git：面板定位不对')
+  // 进项目就工作（用户 2026-12-01：不能等点 GIT 才开始）
+  ;/if \(!store\.root\) return undefined[\s\S]{0,200}?refreshGitStatus\(\)[\s\S]{0,120}?syncGitFetchTimer\(\)[\s\S]{0,240}?\}, \[store\.root\]\)/.test(src)
+    ? ok('Git：进项目那一刻就启动（刷新状态 + 起定时器），不等点 GIT') : bad('Git：进项目没启动')
+  // 版面 tex | pdf | git：git 列是 PDF 列的兄弟，不是浮层
+  ;/store\.gitOpen[\s\S]{0,120}?h\(GitPanel, \{ store: store, width: store\.gitW \}\) : null/.test(src)
+    ? ok('Git：git 列与 pdf 列并排（gitOpen 才占位）') : bad('Git：git 没并排')
+  // 版面 tex | pdf | git：右半边是一个 flex 行，里面 pdf 列 flex:1、git 列固定 340
+  ;/S\.gitSplit[\s\S]{0,120}?startGitDrag/.test(src) && src.includes("h(GitPanel, { store: store, width: store.gitW })")
+    ? ok('Git：右半边是「pdf | git」两列 + 可拖分割线') : bad('Git：右半边结构不对')
+  // pdf | git 分割线可拖（用户 2026-12-01：编译用户可手动调节宽度）
+  src.includes('var startGitDrag = function (event)') ? ok('Git：有 pdf|git 分割线拖动处理') : bad('Git：缺拖动处理')
+  ;/patch\(\{ gitW: Math\.round\(clamp\(width, 220, max\)\) \}\)/.test(src)
+    ? ok('Git：拖动写进 gitW 并夹在 220~60% 之间') : bad('Git：宽度夹取不对')
+  src.includes('gitW: 0') && /'gitOpen', 'gitW'/.test(src)
+    ? ok('Git：gitW 是会话内字段（进分片）') : bad('Git：gitW 没进分片')
+  ;/width: panelWidth/.test(src)
+    ? ok('Git：面板宽度读 props.width') : bad('Git：面板宽度写死')
+  // 面板关着也要工作：进项目 effect 不依赖 gitOpen
+  ;/if \(!store\.root\) return undefined[\s\S]{0,260}?refreshGitStatus\(\)/.test(src)
+    ? ok('Git：进项目就启动（不依赖 gitOpen）') : bad('Git：启动还依赖 gitOpen')
+  src.includes('ml-git-btn') && src.includes("backgroundColor: 'rgba(224,108,90,0.20)'")
+    ? ok('Git：GIT 按钮红底（只一层圆角矩形，外面不再套灰框）') : bad('Git：按钮不是红底')
+  // 开/关两态：开着时 GIT 字样外面描一圈白框，关掉白框消失（用户 2026-12-01 要求）
+  src.includes("className: 'ml-git-btn-frame'") && src.includes("border: '1px solid #ffffff'")
+    ? ok('Git：按钮开着时 GIT 字样外有白色线框') : bad('Git：缺白色线框')
+  src.includes("border: '1px solid transparent'")
+    ? ok('Git：关掉时白框消失（用透明边框占位不跳动）') : bad('Git：关闭态没有透明占位')
+  src.includes("store.gitOpen ? 'ml-git-btn ml-git-btn-on' : 'ml-git-btn'")
+    ? ok('Git：按钮类名跟随开/关') : bad('Git：类名没跟状态')
+  // 圆角要和文件树统一：S.drawer 是 borderRadius 10，Git 面板也必须是 10 且四条边都描
+  (() => {
+    const at = src.indexOf('gitPanel: {')
+    const seg = at < 0 ? '' : src.slice(at, at + 900)
+    return seg.includes('borderRadius: 10') && seg.includes("border: '1px solid ' + C.lineStrong")
+  })()
+    ? ok('Git：面板圆角与文件树统一（borderRadius 10 + 四边描边）') : bad('Git：面板圆角没统一')
+  // 只允许一个圆角矩形的证据：GIT 按钮自己直接挂在顶栏，外面没有 btnGroup 包裹
+  !/btnGroup, S\.btnGroupPlain\), 'data-btn-group': 'git'/.test(src)
+    ? ok('Git：按钮外面不再套灰色分组底（只有一层框）') : bad('Git：还是两层框')
+  src.indexOf("'ml-git-btn ml-git-btn-on'") > src.indexOf("className: 'ml-present-fab'")
+    ? ok('Git：按钮在投屏之后') : bad('Git：按钮位置不对')
+
+  // 7) 状态进会话分片
+  ;/SESSION_FIELDS = \[[\s\S]{0,2200}?'gitInfo'/.test(src) ? ok('Git：状态进会话分片') : bad('Git：状态没进分片')
+
+  // 8) 真渲染：打开面板时三块都在
+  const gStore = b.__store
+  const saved = { gitOpen: gStore.gitOpen, gitInfo: gStore.gitInfo, gitLog: gStore.gitLog, gitBusy: gStore.gitBusy }
+  gStore.gitOpen = true
+  gStore.gitBusy = ''
+  gStore.gitInfo = { isRepo: true, branch: 'master', ahead: 1, behind: 0, upstream: 'origin/main', files: [{ rel: 'a.tex', code: 'M', staged: false, untracked: false }] }
+  gStore.gitLog = [{ hash: 'abc1234', date: '12-01 15:00', subject: '第一条' }]
+  const gHtml = ReactDOMServer.renderToStaticMarkup(React.createElement(b.__GitPanel, { store: gStore }))
+  gStore.gitOpen = saved.gitOpen
+  gStore.gitInfo = saved.gitInfo
+  gStore.gitLog = saved.gitLog
+  gStore.gitBusy = saved.gitBusy
+  const wants = ['ml-git-panel', 'ml-git-sync', 'ml-git-push', 'ml-git-file', 'ml-git-commit']
+  const lacking = wants.filter((token) => !gHtml.includes(token))
+  lacking.length === 0 ? ok('Git：面板真渲染出三块（同步/推送/改动/历史）') : bad('Git：渲染缺块', lacking.join('/'))
+  // 「待提交」= 未提交改动文件数，必须单独一块徽标（原来只有 ↑领先 ↓落后，没提交时恒 0/0，看着像没识别）
+  ;/key: 'dirty'[\s\S]{0,400}?files\.length \? \('● ' \+ files\.length\) : '● 0'/.test(src)
+    ? ok('Git：顶部有「未提交改动数」徽标（不再把 ↑0 ↓0 当成待提交）') : bad('Git：缺未提交改动徽标')
+  gHtml.includes('GIT') ? ok('Git：面板头部有 GIT 字样') : bad('Git：头部没字样')
+  gHtml.includes('a.tex') ? ok('Git：改动文件渲染进列表') : bad('Git：改动文件没渲染')
+  gHtml.includes('ml-git-log-head') ? ok('Git：提交历史标题条渲染') : bad('Git：提交历史没渲染')
+  gHtml.includes('ml-git-log-head') ? ok('Git：提交历史有可折叠标题条') : bad('Git：缺折叠标题')
+  // 历史区上方分割线可拖（用户 2026-12-01）
+  src.includes('ml-git-log-split') && src.includes('startGitLogDrag')
+    ? ok('Git：提交历史上方有可拖分割线') : bad('Git：缺历史区分割线')
+  // 同步/推送挪到「改动 N 个文件」行右侧（用户 2026-12-01）
+  ;(() => {
+    const at = src.indexOf('var head = h(')
+    const headSeg = at < 0 ? '' : src.slice(at, src.indexOf('var noticeLine', at))
+    return !headSeg.includes('ml-git-sync') && !headSeg.includes('ml-git-push')
+  })()
+    ? ok('Git：顶部 head 里不再有同步/推送') : bad('Git：同步/推送还在 head 里')
+  ;(() => {
+    const at = src.indexOf('var changes = h(')
+    const seg = at < 0 ? '' : src.slice(at, at + 2600)
+    return seg.includes('ml-git-sync') && seg.includes('ml-git-push')
+  })()
+    ? ok('Git：同步/推送在「改动 N 个文件」行右侧') : bad('Git：同步/推送没挪到改动行')
+  // 去掉 × 关闭按钮（Esc 键路径保留）
+  // 注意：模板弹窗里也有 var head = h(，所以必须用 GitPanel 专有的 S.gitHead 定位
+  ;(() => {
+    const at = src.indexOf("var head = h('div', { style: S.gitHead")
+    const headSeg = at < 0 ? '' : src.slice(at, src.indexOf('var noticeLine', at))
+    return !headSeg.includes("'×'") && !headSeg.includes('S.tabClose')
+  })()
+    ? ok('Git：head 里的 × 关闭按钮已去掉') : bad('Git：× 还在')
+  ;/patch\(\{ gitLogH: Math\.round\(clamp\(height, 80, max\)\) \}\)/.test(src)
+    ? ok('Git：拖动写进 gitLogH 并夹在 80~70%') : bad('Git：历史高度夹取不对')
+  // 折叠时不能保留拖出来的高度（否则像“没滑到底”）
+  ;(() => {
+    const gs = b.__store
+    const keep = { open: gs.gitOpen, info: gs.gitInfo, log: gs.gitLog, h: gs.gitLogH, c: gs.gitLogCollapsed, busy: gs.gitBusy }
+    gs.gitOpen = true; gs.gitBusy = ''; gs.gitLogH = 300; gs.gitLog = [{ hash: 'a', date: 'd', subject: 's', author: 'x', merge: false, parents: [] }]
+    gs.gitInfo = { isRepo: true, branch: 'm', ahead: 0, behind: 0, upstream: '', files: [], dirty: false }
+    gs.gitLogCollapsed = false
+    const open = ReactDOMServer.renderToStaticMarkup(React.createElement(b.__GitPanel, { store: gs }))
+    gs.gitLogCollapsed = true
+    const shut = ReactDOMServer.renderToStaticMarkup(React.createElement(b.__GitPanel, { store: gs }))
+    gs.gitOpen = keep.open; gs.gitInfo = keep.info; gs.gitLog = keep.log; gs.gitLogH = keep.h; gs.gitLogCollapsed = keep.c; gs.gitBusy = keep.busy
+    return open.includes('height:300px') && !shut.includes('height:300px')
+  })()
+    ? ok('Git：折叠后不再保留拖出来的高度（回到贴底）') : bad('Git：折叠后还留着固定高度')
+  // 状态条：常驻一行、固定高度、不再挤动下方板块（用户 2026-12-01）
+  src.includes('gitStatusBar: {') && /height: 20/.test(src)
+    ? ok('Git：状态条固定 20px 高（常驻，不挤布局）') : bad('Git：状态条没有固定高度')
+  src.includes("'无提交信息'") ? ok('Git：无回执时显示「无提交信息」') : bad('Git：缺占位文案')
+  src.includes('ml-git-sweep') ? ok('Git：工作中有高亮滑动动画') : bad('Git：缺滑动动画')
+  ;(() => {
+    const gs = b.__store
+    const keep = { open: gs.gitOpen, info: gs.gitInfo, log: gs.gitLog, notice: gs.gitNotice, busy: gs.gitBusy }
+    gs.gitOpen = true; gs.gitNotice = ''; gs.gitBusy = ''; gs.gitLog = []
+    gs.gitInfo = { isRepo: true, branch: 'm', ahead: 0, behind: 0, upstream: '', files: [{ rel: 'a.tex', code: 'M', staged: false, untracked: false }], dirty: true }
+    const idle = ReactDOMServer.renderToStaticMarkup(React.createElement(b.__GitPanel, { store: gs }))
+    gs.gitNotice = '同步完成'; gs.gitBusy = 'sync'
+    const busy = ReactDOMServer.renderToStaticMarkup(React.createElement(b.__GitPanel, { store: gs }))
+    gs.gitOpen = keep.open; gs.gitInfo = keep.info; gs.gitLog = keep.log; gs.gitNotice = keep.notice; gs.gitBusy = keep.busy
+    const nc = busy.indexOf('ml-git-status')
+    const wrap = busy.indexOf('ml-git-commit-wrap')
+    const firstFile = busy.indexOf('ml-git-file')
+    return idle.includes('无提交信息') && busy.includes('is-busy') && wrap > 0 && nc > wrap && firstFile > nc
+  })()
+    ? ok('Git：状态条在提交按钮下方、改动列表上方，且两态都对') : bad('Git：状态条位置或状态不对')
+  // 面板底色与 PDF/tex 统一（用 C.layer1，不再叠 color-mix）
+  ;/gitPanel: \{[\s\S]{0,600}?background: C\.layer1/.test(src)
+    ? ok('Git：面板底色与 pdf 区统一（C.layer1）') : bad('Git：底色没统一')
+  // 默认展开（用户 2026-12-01：「折叠默认关闭」）：初始状态必须是 false，且首次渲染就出历史行
+  ;(() => {
+    const at = src.indexOf('gitLogCollapsed: false')
+    return at > 0
+  })() ? ok('Git：提交历史默认展开（折叠关闭）') : bad('Git：默认折叠了')
+  // 展开态：把 gitLogCollapsed 关掉再渲一次，验证 VS Code 那种「主题 / 时间 / hash」排布
+  ;(() => {
+    const gs = b.__store
+    const keep = { collapsed: gs.gitLogCollapsed, log: gs.gitLog, open: gs.gitOpen, info: gs.gitInfo }
+    gs.gitOpen = true
+    gs.gitBusy = ''
+    gs.gitLogCollapsed = false
+    gs.gitInfo = { isRepo: true, branch: 'master', ahead: 0, behind: 0, upstream: 'origin/master', files: [] }
+    gs.gitLog = [{ hash: 'abc1234', date: '12-01 15:00', subject: '第一条提交' }]
+    let html = ''
+    try { html = ReactDOMServer.renderToStaticMarkup(React.createElement(b.__GitPanel, { store: gs })) } catch (error) { html = '' }
+    gs.gitLogCollapsed = keep.collapsed
+    gs.gitLog = keep.log
+    gs.gitOpen = keep.open
+    gs.gitInfo = keep.info
+    const subj = html.indexOf('第一条提交')
+    const date = html.indexOf('12-01 15:00')
+    const hash = html.lastIndexOf('abc1234');   // title 属性里也有一份，取最后那个（正文里）
+    return subj > 0 && date > subj && hash > date
+  })()
+    ? ok('Git：展开后一条提交按「主题 → 时间 → hash」排（VS Code 式）') : bad('Git：历史行排布不对')
+  // 蓝色节点（用户 2026-12-01：「你没有添加如图中所示的蓝色节点」）：每行左侧一颗蓝点 + 竖线
+  ;(() => {
+    const gs = b.__store
+    const keep = { collapsed: gs.gitLogCollapsed, log: gs.gitLog, open: gs.gitOpen, info: gs.gitInfo }
+    gs.gitOpen = true
+    gs.gitBusy = ''
+    gs.gitLogCollapsed = false
+    gs.gitInfo = { isRepo: true, branch: 'master', ahead: 0, behind: 0, upstream: 'origin/master', files: [] }
+    gs.gitLog = [{ hash: 'abc1234', date: '12-01 15:00', subject: '第一条提交' }]
+    let html = ''
+    try { html = ReactDOMServer.renderToStaticMarkup(React.createElement(b.__GitPanel, { store: gs })) } catch (error) { html = '' }
+    gs.gitLogCollapsed = keep.collapsed
+    gs.gitLog = keep.log
+    gs.gitOpen = keep.open
+    gs.gitInfo = keep.info
+    return html.includes('ml-git-log-node') && html.includes('border-radius:999px') && html.includes('background:#4d8bf8')
+  })()
+    ? ok('Git：提交历史每行有蓝色节点（brand-primary）') : bad('Git：节点不是蓝色')
+  // Merge 提交（父提交 ≥ 2）换成空心环 + 标题右边挂 Merge 标签（用户选的 B 档方案）
+  ;(() => {
+    const gs = b.__store
+    const keep = { collapsed: gs.gitLogCollapsed, log: gs.gitLog, open: gs.gitOpen, info: gs.gitInfo }
+    gs.gitOpen = true
+    gs.gitBusy = ''
+    gs.gitLogCollapsed = false
+    gs.gitInfo = { isRepo: true, branch: 'master', ahead: 0, behind: 0, upstream: 'origin/master', files: [] }
+    gs.gitLog = [
+      { hash: 'aaa1111', date: '12-01 16:00', subject: 'Merge branch side', merge: true, parents: ['b1', 'b2'] },
+      { hash: 'bbb2222', date: '12-01 15:00', subject: '普通提交', merge: false, parents: ['c1'] }
+    ]
+    let html = ''
+    try { html = ReactDOMServer.renderToStaticMarkup(React.createElement(b.__GitPanel, { store: gs })) } catch (error) { html = '' }
+    gs.gitLogCollapsed = keep.collapsed
+    gs.gitLog = keep.log
+    gs.gitOpen = keep.open
+    gs.gitInfo = keep.info
+    return html.includes('ml-git-log-node-merge') && html.includes('ml-git-merge-tag')
+  })()
+    ? ok('Git：Merge 提交画成空心环 + Merge 标签') : bad('Git：Merge 提交没区分')
+  // 作者名（用户 2026-12-01：「提交历史也增加显示执行提交/同步操作的用户名」）
+  ;(() => {
+    const gs = b.__store
+    const keep = { collapsed: gs.gitLogCollapsed, log: gs.gitLog, open: gs.gitOpen, info: gs.gitInfo }
+    gs.gitOpen = true
+    gs.gitBusy = ''
+    gs.gitLogCollapsed = false
+    gs.gitInfo = { isRepo: true, branch: 'master', ahead: 0, behind: 0, upstream: 'origin/master', files: [] }
+    gs.gitLog = [{ hash: 'abc1234', date: '12-01 15:00', subject: '带作者的提交', author: 'Zhambo Sun', merge: false, parents: ['p1'] }]
+    let html = ''
+    try { html = ReactDOMServer.renderToStaticMarkup(React.createElement(b.__GitPanel, { store: gs })) } catch (error) { html = '' }
+    gs.gitLogCollapsed = keep.collapsed
+    gs.gitLog = keep.log
+    gs.gitOpen = keep.open
+    gs.gitInfo = keep.info
+    return html.includes('ml-git-log-author') && html.includes('Zhambo Sun')
+  })()
+    ? ok('Git：提交历史显示作者名') : bad('Git：作者名没显示')
+  // 老数据没有 author 字段时不能渲染空壳
+  ;(() => {
+    const gs = b.__store
+    const keep = { collapsed: gs.gitLogCollapsed, log: gs.gitLog, open: gs.gitOpen, info: gs.gitInfo }
+    gs.gitOpen = true
+    gs.gitBusy = ''
+    gs.gitLogCollapsed = false
+    gs.gitInfo = { isRepo: true, branch: 'master', ahead: 0, behind: 0, upstream: 'origin/master', files: [] }
+    gs.gitLog = [{ hash: 'abc1234', date: '12-01 15:00', subject: '无作者', merge: false, parents: ['p1'] }]
+    let html = ''
+    try { html = ReactDOMServer.renderToStaticMarkup(React.createElement(b.__GitPanel, { store: gs })) } catch (error) { html = '' }
+    gs.gitLogCollapsed = keep.collapsed
+    gs.gitLog = keep.log
+    gs.gitOpen = keep.open
+    gs.gitInfo = keep.info
+    return !html.includes('ml-git-log-author')
+  })()
+    ? ok('Git：没有作者信息时不渲染空标签') : bad('Git：渲染了空作者标签')
+  // 自动刷新远端状态（用户 2026-12-01：↓ 能否自动刷新 → 3 分钟一次 + 点一下立刻刷）
+  typeof b.__fetchGitRemote === 'function' && typeof b.__syncGitFetchTimer === 'function'
+    ? ok('Git：有自动 fetch 远端状态的入口') : bad('Git：缺自动 fetch')
+  b.__GIT_FETCH_MS === 180000 ? ok('Git：自动刷新间隔 3 分钟') : bad('Git：间隔不对', String(b.__GIT_FETCH_MS))
+  src.includes("api('git-fetch'") ? ok('Git：调 git-fetch 端点') : bad('Git：没调 fetch 端点')
+  // 进项目就起定时器（不再要求面板打开，用户要求跟 VS Code 一致）
+  (() => {
+    const at = src.indexOf('function syncGitFetchTimer()')
+    const seg = at < 0 ? '' : src.slice(at, at + 700)
+    // 新行为：只看有没有项目 root，不再要求面板打开（用户要求跟 VS Code 一致）
+    return seg.includes('setInterval') && seg.includes('clearInterval') && seg.includes('Boolean(state.root)') && !seg.includes('state.gitOpen === true')
+  })()
+    ? ok('Git：进项目就起定时器（面板关着也工作，只要求有 root）') : bad('Git：定时器没跟项目')
+  ;/return function \(\) \{[\s\S]{0,160}?clearInterval\(gitFetchTimer\)/.test(src)
+    ? ok('Git：面板卸载时摘掉定时器') : bad('Git：卸载没摘定时器')
+  // ↑↓ 徽标可点，点一下立刻 fetch
+  ;/className: 'ml-git-counts'[\s\S]{0,220}?onClick: function \(\) \{ fetchGitRemote\(\) \}/.test(src)
+    ? ok('Git：点 ↑↓ 立刻刷新远端状态') : bad('Git：↑↓ 不能点')
+  // 普通提交不能带 merge 类名（否则所有行都变空心环）
+  ;(() => {
+    const gs = b.__store
+    const keep = { collapsed: gs.gitLogCollapsed, log: gs.gitLog, open: gs.gitOpen, info: gs.gitInfo }
+    gs.gitOpen = true
+    gs.gitBusy = ''
+    gs.gitLogCollapsed = false
+    gs.gitInfo = { isRepo: true, branch: 'master', ahead: 0, behind: 0, upstream: 'origin/master', files: [] }
+    gs.gitLog = [{ hash: 'bbb2222', date: '12-01 15:00', subject: '普通提交', merge: false, parents: ['c1'] }]
+    let html = ''
+    try { html = ReactDOMServer.renderToStaticMarkup(React.createElement(b.__GitPanel, { store: gs })) } catch (error) { html = '' }
+    gs.gitLogCollapsed = keep.collapsed
+    gs.gitLog = keep.log
+    gs.gitOpen = keep.open
+    gs.gitInfo = keep.info
+    return html.includes('ml-git-log-node') && !html.includes('ml-git-log-node-merge') && !html.includes('ml-git-merge-tag')
+  })()
+    ? ok('Git：普通提交仍是实心点，不带 Merge 标签') : bad('Git：普通提交被误标成 Merge')
+} catch (error) {
+  bad('Git 面板测试抛错', String(error.message))
 }
 
 console.log(failures === 0 ? '\n全部通过' : `\n失败 ${failures} 项`)

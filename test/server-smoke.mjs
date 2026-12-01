@@ -10,12 +10,12 @@
  *   node test/server-smoke.mjs
  */
 import { spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
-import { API_PREFIX, createPanelHandler, isCompletePng, trimPdfCache } from '../lib/server.js'
+import { API_PREFIX, createPanelHandler, isCompletePng, resolveGitPath, trimPdfCache } from '../lib/server.js'
 import { detectTexLive, getEnginePath } from '../lib/latex.js'
 import { PRESENT_PREFIX, createPresentHandler } from '../lib/present.js'
 
@@ -70,6 +70,24 @@ async function invoke(target, method, endpoint, body, raw) {
 
 async function call(method, endpoint, body, raw) {
   return invoke(handler, method, endpoint, body, raw)
+}
+
+/**
+ * Git 端点：带上 repo 作为 root，把 { ok, value } / { ok:false,error,code } 拆平。
+ * 返回值统一成 { status, ok, value, error, code }，断言直接读。
+ */
+async function callGit(endpoint, body) {
+  const payload = { root: body.root }
+  for (const key of Object.keys(body || {})) if (key !== 'root') payload[key] = body[key]
+  const res = await invoke(handler, 'POST', endpoint, payload)
+  const json = res.json || {}
+  return {
+    status: res.status,
+    ok: json.ok === true,
+    value: json.value,
+    error: json.error,
+    code: json.code
+  }
 }
 
 /** 同上，但打观众页那条前缀（/moling/present/…），没有 { ok, value } 信封。 */
@@ -865,6 +883,133 @@ console.log('15) 投屏观众页（/moling/present 中转）')
   const noStore = await callPresent('GET', 'state')
   var noStoreHeader = String(noStore.headers['cache-control'] || noStore.headers['Cache-Control'])
   noStoreHeader.indexOf('no-store') >= 0 ? ok('中转接口不缓存（no-store）') : bad('状态接口没标 no-store', JSON.stringify(noStore.headers))
+}
+
+// ------------------------------------------------------------------
+// Git 端点（v1.1.11）：在临时目录里真建一个仓库，跑 status / diff / log / show / branches
+// ------------------------------------------------------------------
+if (resolveGitPath()) {
+  console.log('\nGit 端点')
+  const repo = join(fixtures, 'git-repo-tmp') // 必须在 allowedRoots 之内，否则 acceptRoot 直接拒
+  try { rmSync(repo, { recursive: true, force: true }) } catch { /* 忽略 */ }
+  mkdirSync(repo, { recursive: true })
+  const gitRun = (args) => new Promise((resolve) => {
+    const child = spawn(resolveGitPath(), args, { cwd: repo, windowsHide: true })
+    let out = ''
+    child.stdout.on('data', (c) => { out += c.toString('utf8') })
+    child.on('close', (code) => resolve({ code, out }))
+  })
+  try {
+    await gitRun(['init', '-q'])
+    await gitRun(['config', 'user.email', 't@example.com'])
+    await gitRun(['config', 'user.name', 't'])
+    writeFileSync(join(repo, 'a.tex'), 'hello\n')
+    await gitRun(['add', '.'])
+    await gitRun(['commit', '-qm', 'first commit'])
+    writeFileSync(join(repo, 'a.tex'), 'hello\nworld\n')
+    writeFileSync(join(repo, 'b.tex'), 'new\n')
+
+    const repoInfo = await callGit('git-repo', { root: repo })
+    repoInfo.value && repoInfo.value.isRepo === true && repoInfo.value.branch
+      ? ok('Git：认出仓库与分支', String(repoInfo.value.branch))
+      : bad('Git：仓库识别失败', JSON.stringify(repoInfo).slice(0, 200))
+
+    const status = await callGit('git-status', { root: repo })
+    const files = (status.value && status.value.files) || []
+    files.length === 2 ? ok('Git：改动文件两个（改 + 新增）') : bad('Git：改动数量不对', String(files.length))
+    files.some((f) => f.rel === 'a.tex' && f.code === 'M') ? ok('Git：a.tex 判成 M') : bad('Git：a.tex 状态错')
+    files.some((f) => f.rel === 'b.tex' && f.untracked === true) ? ok('Git：b.tex 判成未跟踪') : bad('Git：b.tex 没标未跟踪')
+    status.value.dirty === true ? ok('Git：dirty 标记') : bad('Git：dirty 没置')
+
+    const diff = await callGit('git-diff', { root: repo, rel: 'a.tex' })
+    String(diff.value && diff.value.text).indexOf('+world') > 0
+      ? ok('Git：a.tex 的 diff 里有新增行') : bad('Git：diff 内容不对', JSON.stringify(diff.value).slice(0, 160))
+    const untrackedDiff = await callGit('git-diff', { root: repo, rel: 'b.tex' })
+    untrackedDiff.value && untrackedDiff.value.untracked === true && untrackedDiff.value.text.indexOf('+new') === 0
+      ? ok('Git：未跟踪文件按全新增行显示') : bad('Git：未跟踪 diff 不对', JSON.stringify(untrackedDiff.value).slice(0, 160))
+
+    const log = await callGit('git-log', { root: repo })
+    log.value && log.value.commits && log.value.commits.length === 1 && log.value.commits[0].subject === 'first commit'
+      ? ok('Git：提交历史（1 条，标题正确）') : bad('Git：历史不对', JSON.stringify(log.value).slice(0, 200))
+    // Merge 提交要靠 %p 判出来（父提交 ≥ 2）：这里造一次真合并再验证
+    await gitRun(['checkout', '-q', '-b', 'side'])
+    writeFileSync(join(repo, 'side.tex'), 'side\n')
+    await gitRun(['add', '-A'])
+    await gitRun(['commit', '-qm', 'side commit'])
+    await gitRun(['checkout', '-q', 'master']).then(async (r) => r.code !== 0 && gitRun(['checkout', '-q', 'main']))
+    writeFileSync(join(repo, 'main2.tex'), 'm\n')
+    await gitRun(['add', '-A'])
+    await gitRun(['commit', '-qm', 'master commit'])
+    await gitRun(['merge', '--no-ff', '-m', 'Merge branch side', 'side'])
+    const merged = await callGit('git-log', { root: repo })
+    const mergeRow = merged.value && merged.value.commits && merged.value.commits[0]
+    mergeRow && mergeRow.merge === true && mergeRow.parents.length === 2
+      ? ok('Git：Merge 提交被识别（parents 2 → merge:true）') : bad('Git：Merge 没识别', JSON.stringify(mergeRow && { merge: mergeRow.merge, p: mergeRow.parents }))
+    // 作者名（%an）：本地提交与远端拉下来的都带
+    merged.value.commits[0] && merged.value.commits[0].author
+      ? ok('Git：提交历史带作者名', String(merged.value.commits[0].author)) : bad('Git：作者名缺失')
+    merged.value.commits[0].author === 't'
+      ? ok('Git：作者名取自 git %an（与 config user.name 一致）') : bad('Git：作者名不对')
+    merged.value.commits[1] && merged.value.commits[1].merge === false
+      ? ok('Git：普通提交 merge:false') : bad('Git：普通提交判错')
+    merged.value.commits[merged.value.commits.length - 1].parents.length === 0
+      ? ok('Git：根提交 parents 为空') : bad('Git：根提交 parents 不对')
+
+    const hash = log.value.commits[0].hash
+    const show = await callGit('git-show', { root: repo, hash: hash })
+    show.value && show.value.files && show.value.files.length === 1 && show.value.files[0].rel === 'a.tex'
+      ? ok('Git：单次提交的文件清单') : bad('Git：show 不对', JSON.stringify(show.value).slice(0, 200))
+
+    const branches = await callGit('git-branches', { root: repo })
+    branches.value && branches.value.branches && branches.value.branches.some((b) => b.current === true)
+      ? ok('Git：本地分支清单') : bad('Git：分支清单不对', JSON.stringify(branches.value).slice(0, 160))
+    // git-fetch：只读网络操作。用本地 bare 远端当 origin 验一次（不起网络请求）。
+    const bare = join(fixtures, 'git-bare-tmp.git')
+    try { rmSync(bare, { recursive: true, force: true }) } catch { /* 忽略 */ }
+    await gitRun(['init', '--bare', '-q', bare])
+    await gitRun(['remote', 'add', 'origin', bare])
+    await gitRun(['push', '-q', '-u', 'origin', 'HEAD'])
+    const fetched = await callGit('git-fetch', { root: repo })
+    fetched.value && fetched.value.ok === true ? ok('Git：git-fetch 能刷新远端引用') : bad('Git：fetch 失败', JSON.stringify(fetched.value).slice(0, 160))
+    try { rmSync(bare, { recursive: true, force: true }) } catch { /* 忽略 */ }
+
+    // 「不是仓库」要拿一个真不在任何 git 仓库里的目录来测：
+    // fixtures 在本插件仓库里（本身就是 git 仓库），拿它测会一路找到上层仓库。
+    const noRepoDir = mkdtempSync(join(tmpdir(), 'mlnorepo-'))
+    const noRepoHandler = createPanelHandler({
+      getConfig: () => ({ allowedRoots: [noRepoDir] }),
+      getWorkspaces: () => [],
+      getTexEnv: () => ({ texlivePath: null, engine: 'auto', timeoutMs: 120000 })
+    })
+    const notRepoRes = await invoke(noRepoHandler, 'POST', 'git-repo', { root: noRepoDir })
+    const notRepo = (notRepoRes.json && notRepoRes.json.value) || {}
+    notRepo.isRepo === false
+      ? ok('Git：非仓库目录会明确报不是仓库') : bad('Git：非仓库判定错', JSON.stringify(notRepo).slice(0, 160))
+    try { rmSync(noRepoDir, { recursive: true, force: true }) } catch { /* 忽略 */ }
+
+    // 提交三步：stage-all → git-commit → 再 status 应该是干净的
+    writeFileSync(join(repo, 'c.tex'), 'more\n')
+    const staged = await callGit('git-stage-all', { root: repo })
+    staged.value && staged.value.ok === true ? ok('Git：git-stage-all 仍可用（独立暂存）') : bad('Git：暂存失败', JSON.stringify(staged.value).slice(0, 160))
+    const committed = await callGit('git-commit', { root: repo, message: '第二次提交' })
+    committed.value && committed.value.ok === true && committed.value.empty === false
+      ? ok('Git：git-commit 提交成功') : bad('Git：提交失败', JSON.stringify(committed.value).slice(0, 160))
+    const afterCommit = await callGit('git-status', { root: repo })
+    afterCommit.value && afterCommit.value.files.length === 0
+      ? ok('Git：提交后工作区干净') : bad('Git：提交后还有改动', String(afterCommit.value && afterCommit.value.files.length))
+    const emptyCommit = await callGit('git-commit', { root: repo, message: '空提交' })
+    emptyCommit.value && emptyCommit.value.ok === true && emptyCommit.value.empty === true
+      ? ok('Git：没有改动时提交不报错（empty:true）') : bad('Git：空提交处理错', JSON.stringify(emptyCommit.value).slice(0, 160))
+    const noMessage = await callGit('git-commit', { root: repo, message: '' })
+    noMessage.status === 400 ? ok('Git：空提交信息被挡') : bad('Git：空提交信息没挡', String(noMessage.status))
+
+    const badHash = await callGit('git-show', { root: repo, hash: 'zzz' })
+    badHash.status === 400 ? ok('Git：非法提交号被挡') : bad('Git：非法提交号没挡', String(badHash.status))
+  } finally {
+    try { rmSync(repo, { recursive: true, force: true }) } catch { /* 忽略 */ }
+  }
+} else {
+  skip('没找到 git，跳过 Git 端点自测')
 }
 
 // 收尾
