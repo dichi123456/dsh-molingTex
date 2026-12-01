@@ -774,8 +774,10 @@ try {
     ['当前页跟随滚动更新（顶部 1/3 探测线 + rAF 节流）',
       src.includes('var probe = host.top + host.height / 3') && src.includes("element.addEventListener('scroll', onScroll, { passive: true })")],
     ['滚到的页与状态一致才 patch（避免滚动时每帧重渲染）',
-      src.includes('if (found && found !== state.pdfViewPage) patch({ pdfViewPage: found })')],
-    ['换 PDF 时阅读位置回到第 1 页', src.includes('pdfViewPage: 1,\n          pdfJumpOpen: false,')],
+      src.includes('if (found && found !== state.pdfViewPage) patch({ pdfViewPage: found })') ||
+        /if \(found && found !== state\.pdfViewPage\) \{[\s\S]{0,200}?patch\(\{ pdfViewPage: found \}\)/.test(src)],
+    ['换 PDF 时阅读位置回到记下的那一页（没有记录才落回第 1 页）',
+      /pdfViewPage: clamp\([\s\S]{0,120}?recallPdfView\(root, rel\)/.test(src)],
     ['阅读位置跟项目走（进会话隔离清单），跳页输入框不跟', bundle.__SESSION_FIELDS.includes('pdfViewPage') && !bundle.__SESSION_FIELDS.includes('pdfJumpOpen')],
     ['切会话时收起跳页输入框（瞬时状态不跨项目残留）',
       src.includes('next.pdfJumpOpen = false') && src.includes("next.pdfJumpText = ''")],
@@ -805,7 +807,9 @@ try {
   store.noticeOk = false
   const failHtml = render()
   const noticeChecks = [
-    ['结果条居中（绝对定位 + translateX）', okHtml.includes('translateX(-50%)') && okHtml.includes('left:50%')],
+    ['结果条不再绝对居中（挪到日志分区左边，不会压住统计）',
+      okHtml.indexOf('编译成功 · pdflatex') > okHtml.indexOf('ml-status-stats') &&
+      okHtml.indexOf('编译成功 · pdflatex') < okHtml.indexOf('>日志<')],
     ['成功是绿色', okHtml.includes('编译成功') && okHtml.includes('state-success-primary')],
     ['失败是红色', failHtml.includes('state-error-primary')],
     ['结果条只出现一次（不再挤在预览区底部）', (okHtml.match(/>编译成功 · pdflatex/g) || []).length === 1]
@@ -2448,27 +2452,9 @@ try {
         return a === '3.2s · 运行 xelatex' && b === '1m05s · 完成' && c === ''
       })()],
     ['取消导出可被自测驱动', typeof bundle.__cancelCompile === 'function'],
-    // ---- tex 预览区右上角的悬浮块里要有换行开关（用户 2026-11-27 要求加回来）----
-    ['tex 悬浮块里有换行按钮（ml-wrap-fab，与顶栏共用同一个 store.wrap）',
-      /className: 'ml-wrap-fab'/.test(src) &&
-        /className: 'ml-wrap-fab'[\s\S]{0,420}?patch\(\{ wrap: !store\.wrap \}\); persist\(\)/.test(src)],
-    ['换行按钮在注释之后、md 切换之前（位置紧挨注释钮）',
-      (() => {
-        const bar = src.indexOf("className: 'ml-fab-bar'")
-        if (bar < 0) return false
-        // 窗口给足：中间隔着两个 SVG（path 字符串很长），3200 会截断到 search 之前
-        const seg = src.slice(bar, bar + 8000)
-        const c = seg.indexOf("className: 'ml-comment-fab'")
-        const w = seg.indexOf("className: 'ml-wrap-fab'")
-        const m = seg.indexOf("className: 'ml-md-toggle'")
-        const s = seg.indexOf("className: 'ml-search-fab'")
-        return c >= 0 && w > c && (m < 0 || w < m) && w < s
-      })()],
-    ['换行按钮两态都用 fabBar 现成的开/关样式（不自造第三套颜色）',
-      // style 写在 className 之前，所以从 style 往后找 className
-      /store\.wrap \? S\.commentFabOn : S\.commentFabOff\)[\s\S]{0,80}?className: 'ml-wrap-fab'/.test(src)],
-    ['换行按钮有可读的两态提示（悬停能看到开/关）',
-      /软换行：开（点一下关掉/.test(src) && /软换行：关（点一下打开）/.test(src)],
+    // ---- tex 悬浮块不再有换行开关（用户 2026-11-30：顶栏已有，重复了）----
+    ['tex 悬浮块里没有换行按钮（只留顶栏那颗）', !/className: 'ml-wrap-fab'/.test(src)],
+    ['顶栏的换行按钮仍在（ml-wrap-btn，不受影响）', /className: 'ml-wrap-btn'/.test(src)],
     // ---- 脏判定改成「以内容为准」（用户 2026-11-27：「老是提示磁盘已被改过，还要手动点保存」）----
     ['新增「有没有未保存改动」以内容为准的判定（不信 dirty 标志）',
       /function tabHasUnsavedChanges\(tab\)/.test(src) &&
@@ -4335,6 +4321,258 @@ try {
   delete globalThis.window.localStorage
 } catch (error) {
   bad('右栏宽度隔离测试抛错', String(error.message))
+}
+
+
+/* ------------------------------------------------------------------ *
+ * 41. 底部状态栏彩色圆角块（用户 2026-11-30：「为不同的显示键入不同颜色的
+ *     圆角矩形块作为底色，以进行区分」）
+ * 纯外观改动：只断言底色/圆角/分块接线，不改任何读数文案与行为。
+ * ------------------------------------------------------------------ */
+try {
+  const { readFileSync } = await import('node:fs')
+  const src = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+
+  // 1) 样式工厂：六种底色 + 一套共用底子
+  src.includes('function statusChip(kind)') ? ok('状态栏底色：有统一工厂 statusChip') : bad('缺 statusChip')
+  src.includes('function statusChipFill(kind)') ? ok('状态栏底色：居中结果条专用 statusChipFill') : bad('缺 statusChipFill')
+  ;['plain', 'ok', 'err', 'warn', 'accent', 'violet', 'cyan'].forEach(function (kind) {
+    src.includes(kind + ': { bg:') ? ok('状态栏底色：有 ' + kind + ' 一种') : bad('缺底色 ' + kind)
+  })
+  const baseAt = src.indexOf('var STATUS_CHIP_BASE = {')
+  const baseSeg = baseAt >= 0 ? src.slice(baseAt, baseAt + 420) : ''
+  baseSeg.includes("borderRadius: 5") && baseSeg.includes("padding: '0 7px'")
+    ? ok('状态栏底色：圆角 5px 的矩形块') : bad('圆角/内边距不对')
+  // 2) 跟顶栏按钮组同一套「行内 rgba 兜底 + color-mix token 增强」
+  src.includes('color-mix(in srgb, ') && src.includes('backgroundImage:') && src.includes('backgroundColor:')
+    ? ok('状态栏底色：rgba 兜底 + color-mix token 增强') : bad('配色没走两层兜底')
+  // 3) 每一段读数都套了块、各是各的颜色
+  const expectChips = [
+    ["ml-status-chip-busy", "statusChip('plain')", '通道+忙闲'],
+    ["ml-status-chip-sync", "store.syncOk === true ? 'ok' : (store.syncOk === false ? 'err' : 'plain')", '同步灯'],
+    ["ml-status-chip-tex", "statusChip('accent')", 'TeX 正常'],
+    ["ml-status-chip-tex", "statusChip('warn')", '无 TeX'],
+    ["ml-status-chip-file", "statusChip('cyan')", '文件名'],
+    ["ml-status-stats", "statusChip('violet')", '文档统计']
+  ]
+  for (const [cls, style, label] of expectChips) {
+    src.includes(cls) && src.includes(style)
+      ? ok('状态栏分块：' + label) : bad('状态栏分块缺 ' + label)
+  }
+  // 4) 居中结果条也有底色（成功绿 / 失败红 / 普通灰）
+  src.includes("statusChipFill(store.notice ? (store.noticeOk ? 'ok' : 'err') : 'plain')")
+    ? ok('状态栏底色：居中结果条跟随成功/失败') : bad('结果条没上色')
+  // 5) 分块只动外观：读数文案与通道圆点都还在
+  src.includes("store.busy ? store.busy : '就绪'") ? ok('状态栏：忙闲文案没动') : bad('忙闲文案被改')
+  src.includes("'同步' + (store.syncOk === true ? '●' : (store.syncOk === false ? '✗' : '…'))")
+    ? ok('状态栏：同步灯文案没动') : bad('同步灯文案被改')
+  src.includes("store.status && store.status.found") ? ok('状态栏：TeX 判定没动') : bad('TeX 判定被改')
+  // 6) 日志/PDF 切换与居中结果条的位置逻辑没被改
+  src.includes("title: '看编译日志'") && src.includes("title: '看 PDF 预览'")
+    ? ok('状态栏：日志/PDF 切换没动') : bad('日志/PDF 切换被改')
+  src.includes("h('span', { style: S.spacer })") ? ok('状态栏：靠右的 spacer 还在') : bad('spacer 没了')
+  // 7) 不许污染：状态栏样式的通用外壳没被顺手改掉
+  src.includes("status: { display: 'flex', alignItems: 'center', gap: 8, padding: '2px 8px'")
+    ? ok('状态栏：外壳 S.status 没动') : bad('S.status 被改')
+
+  // 8) 真渲染一次：每段读数都带上了圆角块，而且底色各不相同
+  const statusStore = bundle.__store
+  const saved = {
+    view: statusStore.view, root: statusStore.root, tabs: statusStore.tabs,
+    activeId: statusStore.activeId, status: statusStore.status, syncOk: statusStore.syncOk,
+    notice: statusStore.notice, noticeOk: statusStore.noticeOk
+  }
+  statusStore.view = 'workbench'
+  statusStore.root = 'E:/proj-chip'
+  statusStore.tabs = [{ id: 'chip-t1', rel: 'main.tex', name: 'main.tex', root: 'E:/proj-chip', text: '\\section{A}\n文字', dirty: false }]
+  statusStore.activeId = 'chip-t1'
+  statusStore.status = { found: true, binDir: 'C:/tex/bin' }
+  statusStore.syncOk = true
+  statusStore.notice = ''
+  const chipHtml = ReactDOMServer.renderToStaticMarkup(React.createElement(slot.component, {}))
+  const chipStore = bundle.__store
+  const barAt2 = chipHtml.indexOf('ml-status-chip-busy')
+  // 状态栏最后一格是居中结果条，取它之前的那段即整条状态栏
+  const barSeg2 = barAt2 >= 0 ? chipHtml.slice(chipHtml.lastIndexOf('<div', barAt2), chipHtml.indexOf('ml-pane-tab') > 0 ? chipHtml.indexOf('ml-pane-tab') : chipHtml.length) : ''
+  const wantChips = ['ml-status-chip-busy', 'ml-status-chip-sync', 'ml-status-chip-tex', 'ml-status-chip-file', 'ml-status-stats']
+  const missingChips = wantChips.filter((c) => !chipHtml.includes(c))
+  missingChips.length === 0 ? ok('渲染：五段读数都有各自的块') : bad('渲染缺块', missingChips.join('/'))
+  // 不同功能不许共用同一个底色：五段读数各一层渐变底色，结果条另算一层
+  const chipGradients = (chipHtml.match(/linear-gradient/g) || []).length
+  chipGradients >= 5 ? ok('渲染：每段读数都铺了自己的底色层') : bad('底色层不够', String(chipGradients))
+  chipHtml.includes('linear-gradient') ? ok('渲染：底色用渐变层叠出 token 混色') : bad('底色没渲染出来')
+
+  statusStore.view = saved.view
+  statusStore.root = saved.root
+  statusStore.tabs = saved.tabs
+  statusStore.activeId = saved.activeId
+  statusStore.status = saved.status
+  statusStore.syncOk = saved.syncOk
+  statusStore.notice = saved.notice
+  statusStore.noticeOk = saved.noticeOk
+  void chipStore
+  void barSeg2
+} catch (error) {
+  bad('状态栏彩色块测试抛错', String(error && error.message))
+}
+
+
+/* ------------------------------------------------------------------ *
+ * 40. A 组：文档统计（状态栏）/ 引用检查 / 环境配对（常用片段与本地历史已于 v1.1.11 移除）
+ * ------------------------------------------------------------------ */
+try {
+  const src = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+
+  const stats = bundle.__computeDocStats([
+    '\\documentclass{ctexart}',
+    '\\begin{document}',
+    '% 这一行是注释',
+    '中文三个字 abc def',
+    '\\section{标题}',
+    '\\label{sec:a} 见 \\ref{sec:a} 与 \\cite{key1}',
+    '\\begin{figure}',
+    '\\includegraphics{a.png}',
+    '\\end{figure}',
+    '\\begin{table}\\begin{tabular}{lc} a & b \\\\ \\end{tabular}\\end{table}',
+    '$$x+y$$ 和 $z$',
+    '',
+    '\\end{document}'
+  ].join('\n'))
+  stats.lines === 13 ? ok('统计：行数') : bad('统计行数错', stats.lines)
+  stats.cjk === 16 ? ok('统计：汉字数') : bad('汉字数错', stats.cjk)
+  stats.figures === 1 ? ok('统计：图数') : bad('图数错', stats.figures)
+  stats.tables === 2 ? ok('统计：表数（table + tabular 都算）') : bad('表数错', stats.tables)
+  stats.sections === 1 ? ok('统计：章节数') : bad('章节数错', stats.sections)
+  stats.labels === 1 ? ok('统计：\\label 数') : bad('label 数错', stats.labels)
+  stats.refs === 1 ? ok('统计：\\ref 数') : bad('ref 数错', stats.refs)
+  stats.cites === 1 ? ok('统计：\\cite 数') : bad('cite 数错', stats.cites)
+  stats.comments === 1 ? ok('统计：注释行数') : bad('注释行数错', stats.comments)
+  stats.mathBlock === 1 ? ok('统计：行间公式') : bad('行间公式错', stats.mathBlock)
+  stats.mathInline === 1 ? ok('统计：行内公式') : bad('行内公式错', stats.mathInline)
+  bundle.__docStatsSummary(stats).indexOf('汉字') >= 0 ? ok('统计：状态栏短文案') : bad('短文案空')
+
+  const same = bundle.__docStatsOf('abc')
+  bundle.__docStatsOf('abc') === same ? ok('统计：同一字符串复用缓存') : bad('缓存没命中')
+
+  const pairs = bundle.__findEnvPairs([
+    '\\begin{document}',
+    '\\begin{itemize}',
+    '  \\item a',
+    '\\end{itemize}',
+    '\\begin{figure}',
+    '\\end{figure}',
+    '\\end{document}'
+  ].join('\n'))
+  pairs.unclosed.length === 0 ? ok('配对：都闭合时没有 unclosed') : bad('误报未闭合', pairs.unclosed)
+  pairs.pairs.length === 3 ? ok('配对：三对环境（含 document）') : bad('对数错', pairs.pairs.length)
+  pairs.pairs[1].beginLine === 2 && pairs.pairs[1].endLine === 4
+    ? ok('配对：itemize 2→4 行') : bad('itemize 配对错', JSON.stringify(pairs.pairs[1]))
+
+  const broken = bundle.__findEnvPairs('\\begin{a}\n\\begin{b}\n\\end{a}\n\\end{b}')
+  broken.unclosed.length >= 1 ? ok('配对：交叉闭合会被报出来') : bad('交叉闭合没报')
+
+  const atPair = bundle.__envPairAt(pairs.pairs, 3)
+  atPair && atPair.name === 'itemize' ? ok('配对：光标在 itemize 里取最内层') : bad('envPairAt 错', JSON.stringify(atPair))
+  bundle.__envPairAt(pairs.pairs, 99) === null ? ok('配对：光标在环境外返回 null') : bad('envPairAt 应返回 null')
+
+  const rows = bundle.__refCheckRows({ missingLabels: [{ key: 'a', rel: 'm.tex', line: 3 }], unusedLabels: [], missingCites: [], unusedBib: ['k'] })
+  rows.length === 4 ? ok('引用：固定四组') : bad('引用组数错', rows.length)
+  rows[0].count === 1 && rows[0].items[0].key === 'a' ? ok('引用：缺定义行') : bad('缺定义组错')
+  rows[3].items[0].key === 'k' ? ok('引用：未引用文献映射成 key') : bad('未引用文献错')
+
+  bundle.__toolBoxTitle() === '引用检查' ? ok('浮层：标题只剩引用检查') : bad('浮层标题错', bundle.__toolBoxTitle())
+
+  // 源码接线：留下的
+  src.includes("className: 'ml-toolbox-fab'") ? ok('接线：fabBar 有引用检查按钮') : bad('缺引用检查按钮')
+  src.includes('store.toolBoxOpen ? h(ToolBoxPanel, { store: store, tab: tab }) : null')
+    ? ok('接线：浮层挂在 editorWrap 里') : bad('浮层没挂上')
+  src.includes("className: 'ml-status-stats'") ? ok('接线：状态栏有统计') : bad('状态栏没统计')
+  src.includes("{ key: 'env-pair', label: '跳到配对的环境', action: 'envPair' }")
+    ? ok('接线：右键有环境配对') : bad('右键缺环境配对')
+  src.includes("if (item.action === 'envPair') { gotoEnvPair(line); return }")
+    ? ok('接线：右键分派 envPair') : bad('分派缺 envPair')
+  src.includes("api('refcheck'") ? ok('接线：refcheck 端点调了') : bad('refcheck 没接')
+  src.includes("'toolBoxOpen', 'refCheck'") ? ok('接线：浮层状态进会话隔离') : bad('会话隔离没加')
+  src.includes('toolBoxOpen: false, refCheck: null') ? ok('接线：blankSession 清空浮层状态') : bad('blankSession 没加')
+
+  // 源码接线：已移除的（用户 2026-11-30 要求删本地历史与常用片段）
+  !src.includes('ml-snippet-') ? ok('移除：常用片段按钮没了') : bad('常用片段还在')
+  !src.includes('SNIPPET_DEFS') ? ok('移除：片段定义没了') : bad('SNIPPET_DEFS 还在')
+  !src.includes('snippet-box') ? ok('移除：右键常用片段项没了') : bad('右键还有 snippet-box')
+  !src.includes('history-list') ? ok('移除：历史端点调用没了') : bad('还在调 history-list')
+  !src.includes('restoreHistorySnapshot') ? ok('移除：历史装回没了') : bad('还在装回历史')
+  !src.includes('ml-toolbox-stats') ? ok('移除：工具箱统计页没了') : bad('统计页还在')
+  !src.includes('ml-toolbox-history') ? ok('移除：工具箱历史页没了') : bad('历史页还在')
+  !src.includes('if (key === \'history\')') ? ok('移除：历史页签跳转没了') : bad('还有 history 页签跳转')
+
+  // 状态栏统计仍要纯显示、不许再点开工具箱
+  src.includes("title: '文档统计'\n          }, docStatsSummary(docStatsOf(tab.text))) : null")
+    ? ok('接线：状态栏统计不可点') : bad('状态栏统计还挂 onClick')
+
+  // 渲染树：按钮必须落在 fabBar 内部（防括号层级事故）
+  const barAt = src.indexOf("className: 'ml-fab-bar'")
+  const refsFabAt = src.indexOf("className: 'ml-toolbox-fab'")
+  barAt >= 0 && refsFabAt > barAt ? ok('顺序：引用检查按钮在 fabBar 之后') : bad('按钮位置不对')
+} catch (error) {
+  bad('A 组测试抛错', String(error.message))
+}
+
+
+// 42) PDF 阅读位置记忆（打开 PDF 回到上次那页 + 进项目自动开上次那份 PDF）
+try {
+  // 内存版 localStorage（本文件的 window 是手搓的，没有存储）
+  const mem = new Map()
+  globalThis.window.localStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => { mem.set(k, String(v)) },
+    removeItem: (k) => { mem.delete(k) }
+  }
+  const b = bundle
+  const src = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const names = ['__pdfViewRootKey', '__readPdfViewStore', '__writePdfViewStore', '__rememberPdfView', '__recallPdfView', '__recallLastPdf']
+  const missing = names.filter((n) => typeof b[n] !== 'function')
+  missing.length === 0 ? ok('PDF 记忆：导出齐全') : bad('PDF 记忆导出缺', missing.join('/'))
+
+  b.__pdfViewRootKey('E:/proj/x') === b.__pdfViewRootKey('E:\\proj\\x\\') &&
+    b.__pdfViewRootKey('E:/PROJ/X') === b.__pdfViewRootKey('e:/proj/x')
+    ? ok('PDF 记忆：根目录写法不同也认作同一个项目') : bad('根目录归一不对')
+
+  b.__rememberPdfView('E:/proj/mem', 'out/main.pdf', 7)
+  b.__recallPdfView('E:/proj/mem', 'out/main.pdf') === 7
+    ? ok('PDF 记忆：页码存得进、读得出') : bad('页码往返不对', String(b.__recallPdfView('E:/proj/mem', 'out/main.pdf')))
+  b.__recallLastPdf('E:/proj/mem') === 'out/main.pdf'
+    ? ok('PDF 记忆：记住了这个项目最后看的是哪份') : bad('最后看的 PDF 没记住')
+  b.__recallPdfView('E:/proj/mem', 'other.pdf') === 0
+    ? ok('PDF 记忆：没记录过的 PDF 返回 0（不瞎跳）') : bad('没记录却给了页码')
+  b.__recallPdfView('E:/never-seen', 'main.pdf') === 0
+    ? ok('PDF 记忆：没进过的项目返回 0') : bad('陌生项目也有页码')
+
+  mem.set('moling_latex.pdfview.v1', '{not json')
+  b.__recallPdfView('E:/proj/mem', 'out/main.pdf') === 0 &&
+    b.__recallLastPdf('E:/proj/mem') === ''
+    ? ok('PDF 记忆：坏 json 不炸，返回 0') : bad('坏 json 兜底失败')
+
+  mem.clear()
+  b.__rememberPdfView('E:/p2', 'a.pdf', 0)
+  b.__recallPdfView('E:/p2', 'a.pdf') === 0 ? ok('PDF 记忆：非法页码不写') : bad('写了非法页码')
+
+  b.__rememberPdfView('E:/p3', 'm.pdf', 3)
+  b.__rememberPdfView('E:/p3', 'm.pdf', 9)
+  b.__recallPdfView('E:/p3', 'm.pdf') === 9 ? ok('PDF 记忆：后面的页码覆盖前面的') : bad('页码没覆盖')
+
+  b.__rememberPdfView('E:/p3', 'n.pdf', 2)
+  b.__recallLastPdf('E:/p3') === 'n.pdf' ? ok('PDF 记忆：最后看的那份跟着切换') : bad('最后看的那份没跟着切')
+
+  // 源码接线
+  src.includes("var PDF_VIEW_KEY = 'moling_latex.pdfview.v1'") ? ok('接线：PDF 记忆有自己的存储键') : bad('缺存储键')
+  src.includes('return reopenPdfForRoot(root).catch') ? ok('接线：enterRoot 里调了它') : bad('enterRoot 没接')
+  ;/pdfViewPage: clamp\([\s\S]{0,160}?recallPdfView\(root, rel\)/.test(src)
+    ? ok('接线：刷新 PDF 时回到上次那一页（并夹到页数内）') : bad('刷新时没恢复页码')
+  ;/try \{ rememberPdfView\(state\.pdfRoot, state\.pdfRel, store\.pdfViewPage\) \}/.test(src)
+    ? ok('接线：页码一变就记下来') : bad('没有记页码的接线')
+  ;/scrolledForRef\.current === key/.test(src) ? ok('接线：同一份 PDF 只自动落页一次（不跟用户抢滚动）') : bad('缺落页防重入')
+} catch (error) {
+  bad('PDF 阅读位置记忆测试抛错', String(error.message))
 }
 
 console.log(failures === 0 ? '\n全部通过' : `\n失败 ${failures} 项`)

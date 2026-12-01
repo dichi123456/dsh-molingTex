@@ -549,6 +549,57 @@ console.log('7) 编辑器内核资源（asset 端点）')
   missing.status === 400 && missing.json && missing.json.ok === false ? ok('不存在的资源报错') : bad('缺资源未报错')
 }
 
+console.log('7b) 全项目引用检查（A 组）')
+{
+  const dir = mkdtempSync(join(tmpdir(), 'moling-refcheck-'))
+  const sub = createPanelHandler({
+    getConfig: () => ({ allowedRoots: [dir] }),
+    getWorkspaces: () => [],
+    getTexEnv: () => ({ texlivePath: null, engine: 'auto', timeoutMs: 120000 })
+  })
+  const local = (method, endpoint, body) => invoke(sub, method, endpoint, body)
+  const file = join(dir, 'main.tex')
+  writeFileSync(file, '\\label{sec:a}\n见 \\ref{sec:a} 与 \\ref{sec:b}\n\\cite{have,miss}\n\\label{unused}\n', 'utf8')
+  writeFileSync(join(dir, 'refs.bib'), '@article{have,\n title={T},\n author={A},\n year={2020}\n}\n@article{spare,\n title={S}\n}\n', 'utf8')
+
+  const refs = await local('POST', 'refcheck', { root: dir })
+  const value = refs.json && refs.json.ok ? refs.json.value : null
+  value ? ok('引用：端点正常返回') : bad('引用端点数失败', JSON.stringify(refs.json).slice(0, 160))
+  if (value) {
+    value.missingLabels && value.missingLabels.length === 1 && value.missingLabels[0].key === 'sec:b'
+      ? ok('引用：找出缺定义的 \\ref') : bad('缺定义识别错', JSON.stringify(value.missingLabels))
+    value.unusedLabels && value.unusedLabels.length === 1 && value.unusedLabels[0].key === 'unused'
+      ? ok('引用：找出定义了没引用的 \\label') : bad('未引用 label 识别错', JSON.stringify(value.unusedLabels))
+    value.missingCites && value.missingCites.length === 1 && value.missingCites[0].key === 'miss'
+      ? ok('引用：找出 .bib 里没有的 \\cite') : bad('缺文献识别错', JSON.stringify(value.missingCites))
+    value.unusedBib && value.unusedBib.length === 1 && value.unusedBib[0] === 'spare'
+      ? ok('引用：找出文献库里没被引的条目') : bad('未引用文献识别错', JSON.stringify(value.unusedBib))
+    value.counts && value.counts.files === 1 ? ok('引用：扫描文件数') : bad('扫描文件数错', JSON.stringify(value.counts))
+    value.unusedLabels && value.unusedLabels[0] && value.unusedLabels[0].rel === 'main.tex' && value.unusedLabels[0].line === 4
+      ? ok('引用：结果带文件与行号（可点击跳转）') : bad('结果缺定位', JSON.stringify(value.unusedLabels))
+    value.counts && value.counts.labels === 2 && value.counts.refs === 2 && value.counts.cites === 2
+      ? ok('引用：统计条数（label 2 / ref 2 / cite 2）') : bad('统计条数错', JSON.stringify(value.counts))
+  }
+
+  // 注释行不算引用 / \label 在注释里不算定义
+  writeFileSync(join(dir, 'note.tex'), '% \\ref{ghost}\n\\label{real}\n见 \\ref{real}\n', 'utf8')
+  const refs2 = await local('POST', 'refcheck', { root: dir })
+  const v2 = refs2.json && refs2.json.value ? refs2.json.value : {}
+  const ghostHit = (v2.missingLabels || []).some((item) => item.key === 'ghost')
+  ghostHit ? bad('注释里的 \\ref 被当成引用了') : ok('引用：注释里的 \\ref 不参与检查')
+  const twoFiles = Boolean(v2.counts && v2.counts.files === 2)
+  twoFiles ? ok('引用：跨文件扫描（两个 .tex 都进）') : bad('跨文件扫描数错', JSON.stringify(v2.counts))
+
+  // 历史快照端点已移除（v1.1.11 按用户要求删除）
+  const gone = await local('POST', 'history-list', { root: dir, path: 'main.tex' })
+  gone.status === 404 ? ok('历史：端点已移除（404）') : bad('history 端点还在', String(gone.status))
+
+  const outside = await invoke(sub, 'POST', 'refcheck', { root: join(tmpdir(), 'moling-nope') })
+  outside.json && outside.json.ok === false ? ok('引用：白名单外 root 被挡') : bad('引用端点没挡越界 root')
+
+  rmSync(dir, { recursive: true, force: true })
+}
+
 console.log('8) 错误处理')
 {
   const unknown = await call('POST', 'nope', {})
