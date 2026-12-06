@@ -243,7 +243,7 @@ try {
     ['日志页签', html.includes('日志')],
     ['PDF 页签', html.includes('PDF')],
     ['状态行', html.includes('就绪')],
-    ['左右两栏（右栏 45.0%）', html.includes('width:45.0%')],
+    ['左右两栏（右栏按分栏比例算宽度）', /calc\(var\(--ml-avail\) \* 0\.4500\)/.test(html) || html.includes('width:45.0%')],
     ['tex/pdf 分隔条可拖动', html.includes('col-resize')],
     ['挂载 CodeMirror 宿主', html.includes('ml-cm')],
     ['渲染出 1~6 行行号', ed.includes('data-line="1"') && ed.includes('data-line="6"')],
@@ -4824,8 +4824,8 @@ try {
   // 6) 面板挂在根节点、从右侧滑出、GIT 按钮是红底
   src.includes('h(GitPanel, { store: store, width: store.gitW })') ? ok('Git：面板挂进工作台') : bad('Git：面板没挂')
   src.includes('ml-git-panel') ? ok('Git：面板类名存在') : bad('Git：面板类名缺')
-  ;/store\.error \? h\('div', \{ style: S\.paneStatusError \}[\s\S]{0,400}?h\(GitPanel/.test(src)
-    ? ok('Git：面板挂在右栏里（PDF 区右侧）') : bad('Git：面板没挂进右栏')
+  ;/store\.gitOpen \? h\(GitPanel, \{ store: store, width: store\.gitW \}\) : null/.test(src)
+    ? ok('Git：面板挂在右栏里（PDF / GIT 并排）') : bad('Git：面板没挂进右栏')
   ;/gitPanel: \{[\s\S]{0,900}?width: 280[\s\S]{0,300}?borderLeft/.test(src) && !/gitPanel: \{[\s\S]{0,200}?position: 'absolute'/.test(src)
     ? ok('Git：面板是常驻第三列（tex | pdf | git），不再是浮层') : bad('Git：面板定位不对')
   // 进项目就工作（用户 2026-12-01：不能等点 GIT 才开始）
@@ -4919,7 +4919,94 @@ try {
     return !headSeg.includes("'×'") && !headSeg.includes('S.tabClose')
   })()
     ? ok('Git：head 里的 × 关闭按钮已去掉') : bad('Git：× 还在')
-  ;/patch\(\{ gitLogH: Math\.round\(clamp\(height, 80, max\)\) \}\)/.test(src)
+  // 布局按钮（用户 2026-12-02：「顶部工具栏加布局：仅PDF / 仅编辑器 / 拆分视图」）
+  src.includes("className: 'ml-layout-btn'") ? ok('布局：顶栏有布局按钮') : bad('布局：缺按钮')
+  ;/\{ key: 'split', label: '拆分视图'[\s\S]{0,200}?\{ key: 'editor', label: '仅编辑器'[\s\S]{0,200}?\{ key: 'pdf', label: '仅 PDF'/.test(src)
+    ? ok('布局：下拉三项齐全（拆分视图 / 仅编辑器 / 仅 PDF）') : bad('布局：下拉项不对')
+  src.includes("layoutMode: 'split'") ? ok('布局：默认拆分视图') : bad('布局：默认值不是 split')
+  ;/layoutMode: state\.layoutMode/.test(src) && /saved\.layoutMode === 'editor'/.test(src)
+    ? ok('布局：偏好进 localStorage 且启动恢复') : bad('布局：没持久化')
+  ;/display: store\.layoutMode === 'pdf' \? 'none' : 'flex'/.test(src)
+    ? ok('布局：仅 PDF 时编辑器隐藏') : bad('布局：编辑器没按模式隐藏')
+  ;/display: store\.layoutMode === 'editor' \? 'none' : 'flex'/.test(src)
+    ? ok('布局：仅编辑器时 PDF 列隐藏（点 GIT 也不弹 PDF）') : bad('布局：PDF 没按模式隐藏')
+  ;/store\.layoutMode === 'pdf'[\s\S]{0,80}?'var\(--ml-avail\)'/.test(src)
+    ? ok('布局：仅 PDF 时 PDF 列吃掉全部可用宽') : bad('布局：仅 PDF 没占满')
+  ;/store\.layoutMode === 'editor' \? \{ display: 'none' \}/.test(src)
+    ? ok('布局：仅编辑器（无 PDF）时隐藏 tex|pdf 分隔条') : bad('布局：分隔条没隐藏')
+  // 真渲染三种模式：靠 DOM 里的 display:none / width:100% 判定
+  ;(() => {
+    const st = b.__store
+    const keep = { mode: st.layoutMode, view: st.view, root: st.root, tabs: st.tabs, activeId: st.activeId, files: st.files }
+    st.view = 'workbench'; st.root = 'E:/layout-test'
+    st.tabs = [{ id: 'lt1', rel: 'main.tex', name: 'main.tex', root: 'E:/layout-test', text: 'x', dirty: false }]
+    st.activeId = 'lt1'
+    st.files = [{ rel: 'main.tex', ext: '.tex', size: 1, mtime: 1 }]
+    const shot = (mode) => { st.layoutMode = mode; return ReactDOMServer.renderToStaticMarkup(React.createElement(slot.component, {})) }
+    const splitHtml = shot('split')
+    const editorHtml = shot('editor')
+    const pdfHtml = shot('pdf')
+    st.layoutMode = keep.mode; st.view = keep.view; st.root = keep.root; st.tabs = keep.tabs
+    st.activeId = keep.activeId; st.files = keep.files
+    const editorHidden = (html) => /flex:1;min-width:0;display:none;flex-direction:column;position:relative/.test(html)
+    const pdfHidden = (html) => {
+      const i = html.indexOf('ml-pdf-tabs')
+      return i > 0 && /display:none/.test(html.slice(Math.max(0, i - 420), i))
+    }
+    return splitHtml.includes('ml-layout-btn')
+      && !editorHidden(splitHtml) && !pdfHidden(splitHtml)
+      && !editorHidden(editorHtml) && pdfHidden(editorHtml)
+      && editorHidden(pdfHtml) && !pdfHidden(pdfHtml) && /width:100%/.test(pdfHtml)
+  })()
+    ? ok('布局：三模式真渲染 —— 拆分都显示 / 仅编辑器藏 PDF / 仅 PDF 藏编辑器且占满')
+    : bad('布局：三模式渲染不对')
+  ;(() => {
+    const st = b.__store
+    const keepMode = st.layoutMode
+    st.layoutMode = 'pdf'
+    const tree = ReactDOMServer.renderToStaticMarkup(React.createElement(b.__GitPanel || function () { return null }, { store: Object.assign({}, st, { gitOpen: false }) }))
+    st.layoutMode = keepMode
+    return typeof tree === 'string'
+  })()
+    ? ok('布局：mode=pdf 时组件仍可渲染（无副作用）') : bad('布局：pdf 模式渲染抛错')
+  // 布局 × GIT 交互（用户 2026-12-02 定稿）：GIT 在三种布局下都可停靠右侧，宽度从可用宽里扣
+  ;/var gitPx = store\.gitOpen \? \(Number\(store\.gitW\) > 0 \? Number\(store\.gitW\) : 280\) : 0/.test(src)
+    ? ok('交互：git 宽度从可用宽里扣（三种布局通用）') : bad('交互：git 宽度没参与计算')
+  ;/'--ml-avail': avail/.test(src)
+    ? ok('交互：可用宽做成 CSS 变量供左右两列共用') : bad('交互：缺 --ml-avail 变量')
+  ;/store\.gitOpen\s*\n\s*\? h\('div', \{ style: S\.gitSplit/.test(src)
+    ? ok('交互：只要有 git 列就显示可拖分割线（三种布局通用）') : bad('交互：分隔线不通用')
+  // 动作层真跑：仅编辑器下开 GIT 不再改 layoutMode
+  ;(() => {
+    const st = b.__store
+    const keep = { mode: st.layoutMode, open: st.gitOpen }
+    st.layoutMode = 'editor'; st.gitOpen = false
+    try { b.__toggleGitPanel() } catch (error) { st.layoutMode = keep.mode; st.gitOpen = keep.open; return false }
+    const okNow = st.layoutMode === 'editor' && st.gitOpen === true
+    st.layoutMode = keep.mode; st.gitOpen = keep.open
+    return okNow
+  })()
+    ? ok('交互：实测仅编辑器下开 GIT → 布局不变（仍是 editor）且面板打开') : bad('交互：实测改了布局')
+  // 真渲染矩阵：仅编辑器 + GIT 开着 → PDF 列 display:none、git 面板在
+  ;(() => {
+    const st = b.__store
+    const keep = { mode: st.layoutMode, open: st.gitOpen, view: st.view, root: st.root, tabs: st.tabs, activeId: st.activeId, files: st.files, info: st.gitInfo, log: st.gitLog }
+    st.view = 'workbench'; st.root = 'E:/lg'
+    st.tabs = [{ id: 'lg1', rel: 'main.tex', name: 'main.tex', root: 'E:/lg', text: 'x', dirty: false }]
+    st.activeId = 'lg1'
+    st.files = [{ rel: 'main.tex', ext: '.tex', size: 1, mtime: 1 }]
+    st.gitInfo = { isRepo: true, branch: 'm', ahead: 0, behind: 0, upstream: '', files: [] }
+    st.gitLog = []
+    const shot = (mode, open) => { st.layoutMode = mode; st.gitOpen = open; return ReactDOMServer.renderToStaticMarkup(React.createElement(slot.component, {})) }
+    const eg = shot('editor', true)
+    const es = shot('editor', false)
+    st.layoutMode = keep.mode; st.gitOpen = keep.open; st.view = keep.view; st.root = keep.root
+    st.tabs = keep.tabs; st.activeId = keep.activeId; st.files = keep.files; st.gitInfo = keep.info; st.gitLog = keep.log
+    const pdfIdx = eg.indexOf('ml-pdf-tabs')
+    const pdfHidden = pdfIdx > 0 && /display:none/.test(eg.slice(Math.max(0, pdfIdx - 560), pdfIdx))
+    return eg.includes('ml-git-panel') && pdfHidden && !es.includes('ml-git-panel')
+  })()
+    ? ok('交互：真渲染 —— 仅编辑器+开 GIT 时只出 git 列、PDF 列隐藏') : bad('交互：真渲染下 PDF 还是弹出来了')
     ? ok('Git：拖动写进 gitLogH 并夹在 80~70%') : bad('Git：历史高度夹取不对')
   // 折叠时不能保留拖出来的高度（否则像“没滑到底”）
   ;(() => {
