@@ -245,6 +245,15 @@ console.log('4) 读写文件')
         paged >= 2
           ? ok('PDF 目录：用 pdfinfo -dests 补上页码', paged + ' 条有页码')
           : bad('PDF 目录没有页码', JSON.stringify(entries).slice(0, 160))
+        // 回归：BOOKMARK 第二对方括号里是父引用（[0][-] / [1][section.1]），
+        // 原来正则写死成空括号 → 一条都匹配不上 → 「明明有 main.out 却显示没有目录」
+        const outText = readFileSync(join(tocDir, 'x.out'), 'utf8')
+        ;/\\BOOKMARK\s+\[\d+\]\[[^\]]*\]\{/.test(outText)
+          ? ok('PDF 目录：.out 的 BOOKMARK 第二对方括号非空（父引用）也算', (outText.match(/BOOKMARK\s+\[\d+\]\[[^\]]*\]/) || [''])[0])
+          : skip('PDF 目录：本机 xelatex 产出的 .out 里没有父引用括号，跳过')
+        // 同时确认新正则仍然吃得下「空父引用」的老格式（本机 xelatex 就是这种）
+        ;/\\BOOKMARK\s+\[\d+\]\[[^\]]*\]\{/.test('\\BOOKMARK [1][]{section.1}{\\376\\377\\000A}{}')
+          ? ok('PDF 目录：BOOKMARK 空括号与带父名两种写法都能匹配') : bad('PDF 目录：空括号写法匹配不上')
       }
     } finally {
       rmSync(tocDir, { recursive: true, force: true })
@@ -971,6 +980,92 @@ if (resolveGitPath()) {
     await gitRun(['push', '-q', '-u', 'origin', 'HEAD'])
     const fetched = await callGit('git-fetch', { root: repo })
     fetched.value && fetched.value.ok === true ? ok('Git：git-fetch 能刷新远端引用') : bad('Git：fetch 失败', JSON.stringify(fetched.value).slice(0, 160))
+
+// ------------------------------------------------------------------
+// 全项目替换（v2.0.2）：临时目录里真写盘，验 replace-one / replace-all / 正则 $1
+// ------------------------------------------------------------------
+async function replaceTests() {
+  console.log('\n全项目替换')
+  const dir = join(fixtures, 'repl-tmp')
+  try { rmSync(dir, { recursive: true, force: true }) } catch { /* 忽略 */ }
+  mkdirSync(dir, { recursive: true })
+  try {
+    writeFileSync(join(dir, 'a.tex'), 'foo bar foo\nsecond foo\n')
+    writeFileSync(join(dir, 'b.tex'), 'x foo y\n')
+    const h2 = createPanelHandler({ getConfig: () => ({ allowedRoots: [dir] }), getWorkspaces: () => [], getTexEnv: () => ({}) })
+    const one = await invoke(h2, 'POST', 'replace-one', { root: dir, query: 'foo', replacement: 'BAZ', target: { rel: 'a.tex', line: 2, col: 8 } })
+    one.json && one.json.ok && one.json.value.count === 1
+      ? ok('全项目替换：replace-one 只改一处') : bad('replace-one 不对', JSON.stringify(one.json).slice(0, 160))
+    readFileSync(join(dir, 'a.tex'), 'utf8') === 'foo bar foo\nsecond BAZ\n'
+      ? ok('全项目替换：replace-one 落盘正确') : bad('replace-one 写盘内容不对')
+    const all = await invoke(h2, 'POST', 'replace-all', { root: dir, query: 'foo', replacement: 'Q' })
+    all.json && all.json.ok && all.json.value.total === 3
+      ? ok('全项目替换：replace-all 统计命中数', String(all.json.value.total)) : bad('replace-all 统计不对', JSON.stringify(all.json).slice(0, 160))
+    readFileSync(join(dir, 'a.tex'), 'utf8') === 'Q bar Q\nsecond BAZ\n' && readFileSync(join(dir, 'b.tex'), 'utf8') === 'x Q y\n'
+      ? ok('全项目替换：两个文件都真写盘了') : bad('replace-all 写盘内容不对')
+    const BS = String.fromCharCode(92)
+    writeFileSync(join(dir, 'c.tex'), BS + 'cite{a2019} ' + BS + 'cite{b2020}' + String.fromCharCode(10))
+    const re = await invoke(h2, 'POST', 'replace-all', { root: dir, query: BS + BS + 'cite' + BS + '{([a-z])(' + BS + 'd+)', replacement: BS + 'citep{$1$2', regex: true })
+    re.json && re.json.ok && re.json.value.total === 2
+      ? ok('全项目替换：正则模式 + $1/$2 展开') : bad('正则替换不对', JSON.stringify(re.json).slice(0, 160))
+    readFileSync(join(dir, 'c.tex'), 'utf8') === BS + 'citep{a2019} ' + BS + 'citep{b2020}' + String.fromCharCode(10)
+      ? ok('全项目替换：捕获组替换落盘正确') : bad('捕获组写盘不对')
+    const badRe = await invoke(h2, 'POST', 'replace-all', { root: dir, query: '([', replacement: 'x', regex: true })
+    badRe.status === 400 ? ok('全项目替换：非法正则被挡') : bad('非法正则没挡', String(badRe.status))
+    const empty = await invoke(h2, 'POST', 'replace-all', { root: dir, query: '', replacement: 'x' })
+    empty.status === 400 ? ok('全项目替换：空查询被挡') : bad('空查询没挡', String(empty.status))
+
+// ------------------------------------------------------------------
+// 多文件工程（v2.0.2）：主文档探测 / \include 目标 / 子文件编译实际编主文档 / synctex 用主 PDF
+// ------------------------------------------------------------------
+async function multiFileTests() {
+  console.log('\n多文件工程')
+  const dir = join(fixtures, 'multi-tmp')
+  try { rmSync(dir, { recursive: true, force: true }) } catch { /* 忽略 */ }
+  mkdirSync(dir, { recursive: true })
+  try {
+    // 造一个最小多文件工程：main.tex + content/chap01.tex（子文件带 magic root）
+    writeFileSync(join(dir, 'main.tex'), '\\documentclass{article}\n\\begin{document}\n\\include{content/chap01}\n\\end{document}\n')
+    mkdirSync(join(dir, 'content'), { recursive: true })
+    writeFileSync(join(dir, 'content', 'chap01.tex'), '% !TeX root = ../main.tex\n\\section{One}\ntext\n')
+    const h = createPanelHandler({ getConfig: () => ({ allowedRoots: [dir] }), getWorkspaces: () => [], getTexEnv: () => ({}) })
+    const info = await invoke(h, 'POST', 'main-tex', { root: dir, file: 'content/chap01.tex' })
+    const mainRel = info.json && info.json.ok && info.json.value ? info.json.value.mainRel : ''
+    mainRel === 'main.tex'
+      ? ok('多文件：子文件能定位到主文档 main.tex') : bad('多文件：主文档定位失败', JSON.stringify(info.json).slice(0, 160))
+    const scope = info.json && info.json.ok && info.json.value ? info.json.value.scope : ''
+    scope === 'content/chap01'
+      ? ok('多文件：识别出当前文件对应的 \\include 目标（按章编译用）', scope) : bad('多文件：include 目标没识别', JSON.stringify(info.json).slice(0, 160))
+    const selfInfo = await invoke(h, 'POST', 'main-tex', { root: dir, file: 'main.tex' })
+    const selfMain = selfInfo.json && selfInfo.json.ok ? selfInfo.json.value.mainRel : ''
+    selfMain === 'main.tex' ? ok('多文件：主文档自己就是主文档（scope 为空）') : bad('多文件：主文档判定错', String(selfMain))
+    // 通用性回归：\input 子文件不受 \includeonly 管辖，必须回落全量（不能吹牛只编一章）
+    writeFileSync(join(dir, 'main2.tex'), '\\documentclass{article}\n\\begin{document}\n\\input{content/ipart}\n\\end{document}\n')
+    writeFileSync(join(dir, 'content', 'ipart.tex'), '\\section{I}\ntext\n')
+    const inputInfo = await invoke(h, 'POST', 'main-tex', { root: dir, file: 'content/ipart.tex' })
+    const inputVal = inputInfo.json && inputInfo.json.ok ? inputInfo.json.value : {}
+    inputVal.mainRel === 'main2.tex' && inputVal.scope === ''
+      ? ok('多文件：\\input 子文件不返回 scope（回落全量）') : bad('多文件：\\input 判定错', JSON.stringify(inputVal).slice(0, 160))
+    // 子目录主文档：include 路径相对主文档目录，要能正确匹配
+    mkdirSync(join(dir, 'doc', 'chapters'), { recursive: true })
+    writeFileSync(join(dir, 'doc', 'thesis.tex'), '\\documentclass{article}\n\\begin{document}\n\\include{chapters/intro}\n\\end{document}\n')
+    writeFileSync(join(dir, 'doc', 'chapters', 'intro.tex'), '\\section{Intro}\nx\n')
+    const nested = await invoke(h, 'POST', 'main-tex', { root: dir, file: 'doc/chapters/intro.tex' })
+    const nestedVal = nested.json && nested.json.ok ? nested.json.value : {}
+    nestedVal.mainRel === 'doc/thesis.tex' && nestedVal.scope === 'chapters/intro'
+      ? ok('多文件：子目录主文档也能定位（include 相对主文档目录）') : bad('多文件：子目录主文档定位错', JSON.stringify(nestedVal).slice(0, 160))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+await multiFileTests()
+
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+await replaceTests()
+
     try { rmSync(bare, { recursive: true, force: true }) } catch { /* 忽略 */ }
 
     // 「不是仓库」要拿一个真不在任何 git 仓库里的目录来测：

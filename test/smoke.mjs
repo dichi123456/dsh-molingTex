@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { apply } from '../lib/index.js'
-import { pickLatexEngine, pdfHasObjectStream, prepareFigureShadow } from '../lib/latex.js'
+import { parseTexRootComment, pickLatexEngine, pdfHasObjectStream, prepareFigureShadow } from '../lib/latex.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const fixtures = join(here, 'fixtures')
@@ -355,6 +355,17 @@ if (fullMode) {
     onceNoBib
       ? ok('once 不跑 bibtex（省一趟等待）')
       : bad('once 分支里跑了 bibtex')
+    // 用户 m00001 报「编译子 tex 出来的还是全量 PDF」：quick 档走 runEngine(true)，
+    // 而 argv 分支顺序让 draft 先命中 → \includeonly 被丢掉 → 选「无图编译」就退回全量。
+    const scopeWithDraft = src.indexOf('} else if (draft || extraDefs) {') >= 0
+    scopeWithDraft
+      ? ok('无图编译（draft）与按章 scope 走同一个分支（不再互相挡）')
+      : bad('draft 分支仍然把 extraDefs 挡掉了')
+    const bothInArgs = src.indexOf('const draftPrefix = draft ?') >= 0
+      && src.indexOf('${draftPrefix}${extraDefs}') > src.indexOf('const draftPrefix = draft ?')
+    bothInArgs
+      ? ok('argv 里 draft 宏前缀与 extraDefs 拼进同一条 -jobname 命令')
+      : bad('draft 宏前缀没和 extraDefs 拼在一起')
   } catch (error) {
     bad('编译失败兜底测试抛错', String(error.message))
   }
@@ -544,6 +555,57 @@ if (fullMode) {
     rmSync(dir, { recursive: true, force: true })
   } catch (error) {
     bad('插图净化测试抛错', String(error.message))
+  }
+
+  console.log('18) 多级工程：编子 tex 要认主文档并只编这一章（\includeonly）')
+  try {
+    const dir = mkdtempSync(join(tmpdir(), 'moling-multifile-'))
+    mkdirSync(join(dir, 'content'), { recursive: true })
+    writeFileSync(join(dir, 'main.tex'), [
+      '\\documentclass{article}',
+      '\\begin{document}',
+      '\\include{content/chap01}',
+      '\\include{content/chap02}',
+      '\\end{document}',
+      ''
+    ].join('\n'))
+    writeFileSync(join(dir, 'content', 'chap01.tex'), 'CHAPONE-MARK\n')
+    writeFileSync(join(dir, 'content', 'chap02.tex'), 'CHAPTWO-MARK\n')
+
+    // 不开编译器，只验「认主文档 + 算出 \includeonly 目标」这一段决策
+    const { resolveCompileTarget, resolveScopeFor } = await import('../lib/latex.js')
+    const existsRel = (rel) => existsSync(join(dir, rel))
+    const readText = (rel) => { try { return readFileSync(join(dir, rel), 'utf8') } catch { return '' } }
+    const listTexFiles = () => ['main.tex', 'content/chap01.tex', 'content/chap02.tex']
+    const mainRel = resolveCompileTarget({ currentRel: 'content/chap02.tex', existsRel, readText, listTexFiles })
+    mainRel === 'main.tex'
+      ? ok('子 tex 认出主文档', mainRel)
+      : bad('没认出主文档', JSON.stringify(mainRel))
+    const scope = resolveScopeFor(mainRel, 'content/chap02.tex', readText(mainRel))
+    scope === 'content/chap02'
+      ? ok('算出 \includeonly 目标', scope)
+      : bad('\includeonly 目标不对', JSON.stringify(scope))
+    resolveScopeFor('main.tex', 'content/chap01.tex', readText('main.tex')) === 'content/chap01'
+      ? ok('换一章目标也跟着换')
+      : bad('换章后目标没跟着换')
+    resolveCompileTarget({ currentRel: 'main.tex', existsRel, readText, listTexFiles }) === 'main.tex'
+      ? ok('编主文档本身时不改目标')
+      : bad('主文档被改成了别的文件')
+    parseTexRootComment('') === ''
+      ? ok('magic comment 纯函数可用')
+      : bad('magic comment 纯函数异常')
+
+    // 工具侧接线：latex_compile 必须把 \includeonly 交给 compileDocument
+    const indexSrc = readFileSync(new URL('../lib/index.js', import.meta.url), 'utf8')
+    indexSrc.indexOf('extraDefs: plan.scope') >= 0
+      ? ok('latex_compile 传了 extraDefs（compileDocument 收到 \\includeonly）')
+      : bad('latex_compile 没传 extraDefs —— 编子 tex 仍会出全量 PDF')
+    indexSrc.indexOf("'includeScope'") >= 0 && indexSrc.indexOf("'compiledFile'") >= 0
+      ? ok('输出 schema 声明了 compiledFile / includeScope')
+      : bad('schema 缺 compiledFile / includeScope')
+    rmSync(dir, { recursive: true, force: true })
+  } catch (error) {
+    bad('多级工程测试抛错', String(error.message))
   }
 
   // 中文用例与生成的 PDF 一并收尾，让 fixtures 里只剩 .tex

@@ -2481,7 +2481,7 @@ try {
       /mode: normalizeCompileMode\(saved\.mode\)/.test(src)],
     ['编译开始那一刻定格 runMode，之后发的就是它',
       // 中间隔着 job 字面量、busy patch、startCompileProgress、saveTab 链 —— 窗口给到 1500
-      /var runMode = normalizeCompileMode\(state\.mode\)[\s\S]{0,1500}?mode: runMode, engine: state\.engine/.test(src)],
+      /var runMode = normalizeCompileMode\(state\.mode\)[\s\S]{0,3000}?mode: runMode,[\s\S]{0,200}?engine: state\.engine/.test(src)],
     ['档位只有一个来源：compileActive 不带额外参数，直接读 state.mode',
       /function compileActive\(\) \{[\s\S]{0,900}?normalizeCompileMode\(state\.mode\)/.test(src) && !/requestedMode/.test(src)],
     ['野值会被就地纠正回界面（不再是「显示无图、实发 full」）',
@@ -2489,7 +2489,7 @@ try {
     ['编译成功提示里带上用的哪种方式',
       /'编译成功 · ' \+ compileModeLabel\(runMode\)/.test(src)],
     ['自动编译走同一个入口（不会另起一套默认值）',
-      (function () {
+(function () {
         const at = src.indexOf('function scheduleAutoCompile')
         const seg = src.slice(at, at + 1600)
         return /compileActive\(\)/.test(seg) && !/compileActive\(\{/.test(seg) && !/mode: *'full'/.test(seg)
@@ -2786,6 +2786,29 @@ try {
     ['关闭按钮 ×', panel.includes('>×<')]
   ]
   for (const [label, passed] of uiChecks) passed ? ok(label) : bad(label)
+
+  // 用户 2026-12-07（截图 314px 宽）：窗口过窄时「替换」两个字被压成竖排（替 / 换）。
+  // 原因：btnFlat 没有 flex:none，行内按钮可被压到 min-content（一个汉字宽）。
+  // 修法：查找行允许换行 + 替换开关不许折行。
+  ;(() => {
+    const tag = (panel.match(/<button[^>]*ml-search-replace-toggle[^>]*>/) || [''])[0]
+    const rowWraps = /searchRow: \{[\s\S]{0,140}?flexWrap: 'wrap'/.test(src)
+    const noShrink = tag.indexOf('white-space:nowrap') >= 0 && tag.indexOf('flex:none') >= 0
+    return rowWraps && noShrink
+  })()
+    ? ok('窄窗排版：查找行可换行，「替换」开关不折行（flex:none + nowrap）')
+    : bad('窄窗排版：「替换」开关仍可能被压成竖排')
+
+  // 同一处：第二行的「替换 / 全部」也是按钮，`flex:none` 只保住宽度、保不住「不被拆行」——
+  // 250px 左右时「全部」会自己掉到下一行。两者包进 S.searchActions（同一 flex 容器）才不拆。
+  ;(() => {
+    const oneFlex = /searchActions: \{[^}]*display: 'flex'[^}]*flex: 'none'/.test(src)
+    const nowrap = /searchAction: \{[\s\S]{0,260}?whiteSpace: 'nowrap'/.test(src)
+    const grouped = /h\('div', \{ style: S\.searchActions \}/.test(src)
+    return oneFlex && nowrap && grouped
+  })()
+    ? ok('窄窗排版：「替换 / 全部」同组不拆行（searchActions 容器 + nowrap）')
+    : bad('窄窗排版：「全部」仍可能被拆到下一行')
 
   // 关掉面板后不该再渲染（放大镜按钮 class 是 ml-search-fab，也算 ml-search 前缀，
   // 所以这里只认浮层自己的 class 与输入框）
@@ -3420,7 +3443,7 @@ try {
         bundle.__presentTimerText({ timer: { elapsed: 3725000, since: 0, paused: true } }) === '1:02:05' &&
         bundle.__presentTimerText({ timer: null }) === '00:00'],
     ['计时暂停后不再走表（elapsed 冻住）',
-      (function () {
+(function () {
         const rt = { nodes: { timerText: { textContent: '', className: '' } },
           timer: { elapsed: 60000, since: 0, paused: true } };
         const frozen = bundle.__presentTimerText(rt);
@@ -3428,7 +3451,7 @@ try {
         return frozen === '01:00' && rt.timer.paused === false && rt.timer.since > 0;
       })()],
     ['计时归零后从 00:00 重新走',
-      (function () {
+(function () {
         const rt = { nodes: { timerText: { textContent: '', className: '' } },
           timer: { elapsed: 90000, since: 0, paused: true } };
         bundle.__presentTimerReset(rt);
@@ -5007,6 +5030,86 @@ try {
     return eg.includes('ml-git-panel') && pdfHidden && !es.includes('ml-git-panel')
   })()
     ? ok('交互：真渲染 —— 仅编辑器+开 GIT 时只出 git 列、PDF 列隐藏') : bad('交互：真渲染下 PDF 还是弹出来了')
+  // 全项目替换（v2.0.2，用户 2026-12-06）：跟「文档内替换」是两套，互不覆盖
+  typeof b.__runProjectReplaceAll === 'function' && typeof b.__runProjectReplaceOne === 'function'
+    ? ok('全项目替换：两个动作已导出') : bad('全项目替换：缺动作')
+  src.includes("api('replace-all'") ? ok('全项目替换：调 replace-all 端点') : bad('全项目替换：没调端点')
+  src.includes("api('replace-one'") ? ok('全项目替换：调 replace-one 端点（单处）') : bad('全项目替换：没调单点端点')
+  src.includes("className: 'ml-projsearch-replace-toggle'") ? ok('全项目替换：面板有「替换」开关') : bad('全项目替换：缺开关')
+  src.includes("className: 'ml-projsearch-replace-all'") ? ok('全项目替换：有「全部替换」按钮') : bad('全项目替换：缺全部替换')
+  src.includes("className: 'ml-projsearch-replace-one'") ? ok('全项目替换：每一条命中都可单点替换') : bad('全项目替换：缺单点按钮')
+  src.includes('projSearchReplaceOpen') && src.includes('projSearchReplace')
+    ? ok('全项目替换：替换行状态独立（不与文档内替换混用）') : bad('全项目替换：状态不对')
+  // 多文件工程（v2.0.2，用户 m06391）：子文件编译/同步都要认主文档
+  ;(function () {
+    if (typeof b.__resolveMainDocument !== 'function') return false
+    var mainTab = { root: 'E:/p', rel: 'main.tex', text: '\\documentclass{article}\n\\include{content/chap01}\n\\begin{document}\nx\n\\end{document}' }
+    var subTab = { root: 'E:/p', rel: 'content/chap01.tex', text: '% !TeX root = ../main.tex\n\\section{One}' }
+    var files = [{ rel: 'main.tex' }, { rel: 'content/chap01.tex' }]
+    var onMain = b.__resolveMainDocument(mainTab, files, [mainTab, subTab])
+    var onSub = b.__resolveMainDocument(subTab, files, [mainTab, subTab])
+    return onMain.mainRel === 'main.tex' && onMain.scope === ''
+      && onSub.mainRel === 'main.tex' && onSub.scope === 'content/chap01' && onSub.isSub === true
+  })()
+    ? ok('多文件：主文档解析 —— 主文件 scope 空 / 子文件回到 main 且带 chap01 scope')
+    : bad('多文件：主文档解析不对')
+;  (function () {
+    if (typeof b.__includeTargetsOf !== 'function') return false
+    var t = b.__includeTargetsOf('\\include{content/chap01}\n\\input{setup/info}\n\\include{content/chap01}')
+    return t.length === 2 && t[0] === 'content/chap01' && t[1] === 'setup/info'
+  })()
+    ? ok('多文件：include 目标抽取（去重、去 .tex）') : bad('多文件：include 抽取不对')
+;  (function () {
+    if (typeof b.__looksLikeDocumentRoot !== 'function') return false
+    return b.__looksLikeDocumentRoot('\\documentclass{article}') === true
+      && b.__looksLikeDocumentRoot('\\chapter{x}') === false
+      && b.__looksLikeDocumentRoot('x \\begin{document} y') === true
+  })()
+    ? ok('多文件：文档根判定（documentclass / begin{document}）') : bad('多文件：文档根判定不对')
+  src.includes('resolveMainDocument(tab, state.files, state.tabs)')
+    ? ok('多文件：编译入口用主文档解析结果') : bad('多文件：编译没走主文档')
+  src.includes('scope: quickScope')
+    ? ok('多文件：按章快速编译的 scope 会传给宿主') : bad('多文件：scope 没传')
+  ;/var mainInfo = resolveMainDocument\(tab, files, state\.tabs\)/.test(src)
+    ? ok('多文件：pdfRelForTab 也会退回主文档的 PDF') : bad('多文件：PDF 关联没回退')
+;  (function () {
+    if (typeof b.__resolveMainDocument !== 'function') return false
+    // 子目录主文档：doc/thesis.tex 引 chapters/intro（路径相对主文档目录）
+    var mainTab = { root: 'E:/p', rel: 'doc/thesis.tex', text: '\\documentclass{article}\n\\include{chapters/intro}\n\\begin{document}\nx\n\\end{document}' }
+    var subTab = { root: 'E:/p', rel: 'doc/chapters/intro.tex', text: '\\section{x}' }
+    var files = [{ rel: 'doc/thesis.tex' }, { rel: 'doc/chapters/intro.tex' }]
+    var got = b.__resolveMainDocument(subTab, files, [mainTab, subTab])
+    return got.mainRel === 'doc/thesis.tex' && got.scope === 'chapters/intro'
+  })()
+    ? ok('多文件：子目录主文档能定位（include 相对主文档目录）') : bad('多文件：子目录主文档定位错')
+  src.includes('store.searchReplaceOpen')
+    ? ok('文档内替换（Ctrl+H）原样保留') : bad('文档内替换被动了')
+  // 面板内替换的可发现性（用户 2026-12-06「没看见替换」）：搜索行里要有一颗「替换」开关
+  src.includes("className: 'ml-search-replace-toggle'")
+    ? ok('文档内替换：查找面板里有「替换」开关（不用记 Ctrl+H）') : bad('文档内替换：面板里看不到入口')
+  // 收起时不能渲染替换行（避免「一直显示但没功能」的错觉）
+  // 真渲染：收起时不出现替换行，展开后出现替换输入框 + 替换/全部两个按钮
+  ;(() => {
+    const st = b.__store
+    const keep = { open: st.searchOpen, rep: st.searchReplaceOpen, q: st.searchQuery }
+    st.searchOpen = true
+    st.searchQuery = 'x'
+    st.searchReplaceOpen = false
+    const closed = ReactDOMServer.renderToStaticMarkup(React.createElement(slot.component, {}))
+    st.searchReplaceOpen = true
+    const opened = ReactDOMServer.renderToStaticMarkup(React.createElement(slot.component, {}))
+    st.searchOpen = keep.open
+    st.searchReplaceOpen = keep.rep
+    st.searchQuery = keep.q
+    const hasReplaceRow = (html) => html.indexOf('class="ml-search-replace"') >= 0
+    return closed.indexOf('ml-search-replace-toggle') >= 0
+      && !hasReplaceRow(closed)
+      && hasReplaceRow(opened)
+      && opened.indexOf('>全部<') >= 0
+  })()
+    ? ok('文档内替换：收起不渲染替换行，展开出现输入框与「替换/全部」')
+    : bad('文档内替换：展开逻辑不对')
+  ;/patch\(\{ gitLogH: Math\.round\(clamp\(height, 80, max\)\) \}\)/.test(src)
     ? ok('Git：拖动写进 gitLogH 并夹在 80~70%') : bad('Git：历史高度夹取不对')
   // 折叠时不能保留拖出来的高度（否则像“没滑到底”）
   ;(() => {
