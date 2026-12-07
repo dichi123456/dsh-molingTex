@@ -5289,5 +5289,253 @@ try {
   bad('Git 面板测试抛错', String(error.message))
 }
 
+/* ------------------------------------------------------------------ *
+ * 45. 文件记忆：按项目记住 tex 区开着的文档（用户 2026-12-07）
+ *     「开了一堆文档，下次再进这个项目还是那批」
+ *     纯函数往返 + 真驱动 enterRoot 恢复 + 源码接线，不动其它功能的断言。
+ * ------------------------------------------------------------------ */
+console.log('\n45) 文件记忆：tex 区开着的文档按项目记住，重进项目原样恢复')
+try {
+  const b = bundle
+  const store = b.__store
+  const src = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const mem = new Map()
+  const prevLS = globalThis.window.localStorage
+  globalThis.window.localStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => { mem.set(k, String(v)) },
+    removeItem: (k) => { mem.delete(k) }
+  }
+
+  // 1) 导出齐全 + 独立存储键
+  const names = ['__openTabsRootKey', '__readOpenTabsStore', '__writeOpenTabsStore', '__rememberOpenTabs',
+    '__recallOpenTabs', '__recallActiveTab', '__openTabStillExists', '__restorableOpenTabs',
+    '__restoreOpenTabs', '__openTabRels']
+  const missing = names.filter((n) => typeof b[n] !== 'function')
+  missing.length === 0 ? ok('文件记忆：导出齐全') : bad('文件记忆导出缺', missing.join('/'))
+  b.__OPEN_TABS_KEY === 'moling_latex.opentabs.v1'
+    ? ok('文件记忆：用自己的存储键（不跟 PDF 记忆挤在一起）') : bad('存储键不对', String(b.__OPEN_TABS_KEY))
+
+  b.__openTabsRootKey('E:/proj/x') === b.__openTabsRootKey('E:\\proj\\x\\') &&
+    b.__openTabsRootKey('E:/PROJ/X') === b.__openTabsRootKey('e:/proj/x')
+    ? ok('文件记忆：根目录写法不同也认作同一个项目') : bad('根目录归一不对')
+
+  // 2) 存 / 取：清单 + 当前标签
+  Object.assign(store, {
+    root: 'E:/proj/mem',
+    tabs: [{ id: 'tab-a', rel: 'a.tex' }, { id: 'tab-b', rel: 'b.tex' }],
+    activeId: 'tab-b'
+  })
+  b.__rememberOpenTabs()
+  b.__recallOpenTabs('E:/proj/mem').join(',') === 'a.tex,b.tex'
+    ? ok('文件记忆：记下这批文档（顺序＝标签条顺序）') : bad('清单往返不对', b.__recallOpenTabs('E:/proj/mem').join(','))
+  b.__recallActiveTab('E:/proj/mem') === 'b.tex'
+    ? ok('文件记忆：当前停在哪一页也记住') : bad('当前标签没记住', b.__recallActiveTab('E:/proj/mem'))
+  b.__openTabRels().join(',') === 'a.tex,b.tex'
+    ? ok('文件记忆：openTabRels 只取 rel') : bad('openTabRels 不对', b.__openTabRels().join(','))
+  b.__recallOpenTabs('E:/never-seen').length === 0
+    ? ok('文件记忆：没进过的项目给空清单（不瞎恢复）') : bad('陌生项目给了清单')
+
+  // 3) 一个标签都没有 → 记录删掉，下次别凭空恢复
+  Object.assign(store, { tabs: [], activeId: null })
+  b.__rememberOpenTabs()
+  b.__recallOpenTabs('E:/proj/mem').length === 0 &&
+    !Object.prototype.hasOwnProperty.call(JSON.parse(mem.get(b.__OPEN_TABS_KEY) || '{}'), 'e:/proj/mem')
+    ? ok('文件记忆：把标签都关了就把记录删掉（下次照旧挑主 tex）') : bad('空项目还留着旧记录')
+
+  // 4) 坏 json 不炸
+  mem.set('moling_latex.opentabs.v1', '{not json')
+  b.__recallOpenTabs('E:/proj/mem').length === 0 && b.__recallActiveTab('E:/proj/mem') === ''
+    ? ok('文件记忆：坏 json 不炸，返回空清单') : bad('坏 json 兜底失败')
+  mem.clear()
+
+  // 5) 文件还在不在（已删 / 挪走的不恢复）
+  const files = [
+    { rel: 'main.tex', size: 120 },
+    { rel: 'content/chap01.tex', size: 30 },
+    { rel: 'empty.tex', size: 0 }
+  ]
+  b.__openTabStillExists('content\\chap01.tex', files)
+    ? ok('文件记忆：斜杠写法不同也认得出这个文件') : bad('斜杠归一失败')
+  b.__openTabStillExists('empty.tex', files)
+    ? ok('文件记忆：空文件（size 0）照样是合法文件') : bad('空文件被当成目录剔掉')
+  !b.__openTabStillExists('gone.tex', files)
+    ? ok('文件记忆：文件被删了就不恢复') : bad('删掉的文件还在恢复清单里')
+  !b.__openTabStillExists('', files)
+    ? ok('文件记忆：空 rel 不算文件') : bad('空 rel 也通过了')
+
+  // 6) 恢复清单：去重 + 剔除已删；上次的当前标签没了就落到第一个
+  b.__rememberOpenTabs('E:/proj/keep', { rels: ['main.tex', 'gone.tex', 'main.tex', 'empty.tex'], activeRel: 'gone.tex' })
+  b.__restorableOpenTabs('E:/proj/keep', files).join(',') === 'main.tex,empty.tex'
+    ? ok('文件记忆：恢复清单去重 + 剔除已删文件') : bad('恢复清单不对', b.__restorableOpenTabs('E:/proj/keep', files).join(','))
+  b.__recallActiveTab('E:/proj/keep') === 'gone.tex'
+    ? ok('文件记忆：记的是当时停的那个标签（文件后删了，恢复时再落到第一个）')
+    : bad('active 记错了', b.__recallActiveTab('E:/proj/keep'))
+  b.__rememberOpenTabs('E:/proj/keep', { rels: ['main.tex', 'empty.tex'], activeRel: 'not-open.tex' })
+  b.__recallActiveTab('E:/proj/keep') === 'main.tex'
+    ? ok('文件记忆：给的当前标签不在清单里就落到第一个') : bad('active 没回落到第一个', b.__recallActiveTab('E:/proj/keep'))
+
+  // 7) 上限：单项目 24 个标签 / 最多记 60 个项目
+  const many = []
+  for (let i = 0; i < 30; i++) many.push('c' + i + '.tex')
+  b.__rememberOpenTabs('E:/proj/cap', { rels: many })
+  b.__recallOpenTabs('E:/proj/cap').length === 24
+    ? ok('文件记忆：单个项目最多记 24 个标签') : bad('单项目上限不对', String(b.__recallOpenTabs('E:/proj/cap').length))
+
+  for (let i = 0; i < 70; i++) b.__rememberOpenTabs('E:/proj/p' + i, { rels: ['x.tex'] })
+  const keptProjects = Object.keys(JSON.parse(mem.get(b.__OPEN_TABS_KEY) || '{}')).length
+  keptProjects <= 60
+    ? ok('文件记忆：最多记 60 个项目（再多的挤掉旧的）', String(keptProjects)) : bad('项目数上限没生效', String(keptProjects))
+
+  // 8) 真驱动 enterRoot：重进项目把这批文档按原顺序全开回来
+  const realFetch = globalThis.fetch
+  const served = [
+    { rel: 'main.tex', name: 'main.tex', size: 120, mtime: 1, editable: true },
+    { rel: 'content/chap01.tex', name: 'chap01.tex', size: 30, mtime: 1, editable: true },
+    { rel: 'content/chap02.tex', name: 'chap02.tex', size: 30, mtime: 1, editable: true }
+  ]
+  globalThis.fetch = async (url, opts) => {
+    const endpoint = String(url).split('/').pop()
+    const body = opts && opts.body ? JSON.parse(opts.body) : {}
+    const reply = (value) => ({ ok: true, status: 200, json: async () => ({ ok: true, value }) })
+    if (endpoint === 'workspaces') {
+      return reply({ workspaces: [{ path: body.root || '', title: 'w', kind: 'workspace' }], openedRoots: [], allowedRoots: [], defaultRoot: null })
+    }
+    if (endpoint === 'tree') {
+      return reply({
+        root: body.root, count: served.length, total: served.length, skipped: 0, truncated: false,
+        files: served, tree: { name: 'w', rel: '', type: 'dir', children: [] }
+      })
+    }
+    if (endpoint === 'read-file') {
+      return reply({ path: 'x', rel: body.path, name: body.path, text: '% ' + body.path + '\n', size: 10, mtime: 1 })
+    }
+    return reply({})
+  }
+  const resetStore = () => Object.assign(store, {
+    root: '', view: 'welcome', tabs: [], activeId: null, tree: null, files: [],
+    pdfRel: '', pdfFor: '', pdfRev: '', notice: '', syncOk: null, syncError: ''
+  })
+  resetStore()
+
+  b.__rememberOpenTabs('E:/proj/reopen', { rels: ['content/chap02.tex', 'main.tex', 'content/chap01.tex'], activeRel: 'main.tex' })
+  await b.__enterRoot('E:/proj/reopen')
+  const restoredRels = store.tabs.map((tab) => tab.rel).join(',')
+  restoredRels === 'content/chap02.tex,main.tex,content/chap01.tex'
+    ? ok('文件记忆：重进项目把上次那批文档按原顺序全开回来') : bad('恢复的标签不对', restoredRels)
+  const activeTab = store.tabs.find((tab) => tab.id === store.activeId)
+  activeTab && activeTab.rel === 'main.tex'
+    ? ok('文件记忆：当前标签摆回上次那个（不是最后一个）') : bad('当前标签没恢复', activeTab ? activeTab.rel : 'none')
+
+  // 9) 没有记录的项目仍按老规矩自动开主 tex（不能被新功能搞坏）
+  resetStore()
+  await b.__enterRoot('E:/proj/fresh')
+  store.tabs.length === 1 && store.tabs[0].rel === 'main.tex'
+    ? ok('文件记忆：没有记录的项目照旧自动开主 tex') : bad('新项目没退回主 tex', store.tabs.map((t) => t.rel).join(','))
+
+  // 10) 记录里有文件已被删 → 只恢复还在的，且不退回「挑主 tex」
+  b.__rememberOpenTabs('E:/proj/shrink', { rels: ['gone.tex', 'content/chap01.tex'] })
+  resetStore()
+  await b.__enterRoot('E:/proj/shrink')
+  store.tabs.length === 1 && store.tabs[0].rel === 'content/chap01.tex'
+    ? ok('文件记忆：记录里有文件已被删 → 只恢复还在的，不退回全量挑主 tex')
+    : bad('缩水清单恢复不对', store.tabs.map((t) => t.rel).join(','))
+  b.__recallOpenTabs('E:/proj/shrink').join(',') === 'content/chap01.tex'
+    ? ok('文件记忆：恢复后按实际开出来的清单回写（删掉的不留在记录里）')
+    : bad('清单没回写', b.__recallOpenTabs('E:/proj/shrink').join(','))
+
+  // 11) autoOpen:false（打开某个具体文件 / 新建文档）不恢复
+  b.__rememberOpenTabs('E:/proj/quiet', { rels: ['main.tex', 'content/chap01.tex'] })
+  resetStore()
+  await b.__enterRoot('E:/proj/quiet', { autoOpen: false })
+  store.tabs.length === 0
+    ? ok('文件记忆：带 autoOpen:false 的进入不恢复（不抢着开文件）') : bad('不该恢复却恢复了', store.tabs.map((t) => t.rel).join(','))
+
+  globalThis.fetch = realFetch
+  resetStore()
+
+  // 12) 源码接线：记忆的写入点不能漏
+  ;/function openTab\(root, rel\)[\s\S]{0,500}?rememberOpenTabs\(root\)/.test(src)
+    ? ok('接线：openTab 打开文档后记一次') : bad('openTab 没记')
+  const cpAt = src.indexOf('function closeProjectFiles()')
+  cpAt >= 0 && src.slice(cpAt, cpAt + 600).indexOf('rememberOpenTabs()') >= 0
+    ? ok('接线：换项目前先把旧项目那批文档记下来') : bad('closeProjectFiles 没记')
+  src.indexOf('function closeTab(id)') >= 0 &&
+    src.slice(src.indexOf('function closeTab(id)'), src.indexOf('function closeTab(id)') + 500).indexOf('rememberOpenTabs()') >= 0
+    ? ok('接线：关标签后立刻改记录（关掉的不该下次又冒出来）') : bad('closeTab 没记')
+  src.indexOf('onClick: function () { patch({ activeId: item.id }); persist(); rememberOpenTabs() }') >= 0
+    ? ok('接线：点标签切换时把「当前标签」也记下来') : bad('标签点击没记当前标签')
+  src.indexOf('restoreOpenTabs(root)') >= 0 &&
+    src.indexOf('if (restored) return undefined') > src.indexOf('restoreOpenTabs(root)')
+    ? ok('接线：进项目先恢复上次那批，恢复成功就不再挑主 tex') : bad('enterRoot 没接恢复')
+  src.indexOf('if (restoringTabs) return') >= 0 && src.indexOf('restoringTabs = true') >= 0
+    ? ok('接线：恢复途中不把「还没开完的清单」写回去（防截断）') : bad('缺恢复期防写回')
+
+  globalThis.window.localStorage = prevLS
+} catch (error) {
+  bad('文件记忆测试抛错', String(error.message))
+}
+
+console.log('\n46) 标签条：去掉横向滚动条，放不下的文档收进右侧「…」弹窗')
+try {
+  const b = bundle
+  const store = b.__store
+  const src = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+
+  // 1) 纯函数：判定哪些标签没完整显示
+  // clipRect 是裁切层的外框（含左右 4px 内边距），所以标签至少从 left+4 起步
+  const clip = { left: 0, right: 100 }
+  const cases = [
+    [{ id: 'a', rect: { left: 4, right: 44, width: 40 } }],
+    [{ id: 'a', rect: { left: 4, right: 44, width: 40 } }, { id: 'b', rect: { left: 45, right: 94, width: 49 } }],
+    [{ id: 'a', rect: { left: -30, right: 10, width: 40 } }, { id: 'b', rect: { left: 11, right: 60, width: 49 } }],
+    [{ id: 'a', rect: { left: 4, right: 44, width: 40 } }, { id: 'b', rect: { left: 60, right: 140, width: 80 } }],
+    [{ id: 'a', rect: { left: 0, right: 0, width: 0 } }]
+  ]
+  const outs = cases.map((c) => b.__tabsOutsideViewport(clip, c).join(','))
+  outs.join('|') === '||a|b|'
+    ? ok('标签条溢出：完全在视野内的不收、越界左/右都收、零宽度忽略')
+    : bad('溢出判定不对', outs.join('|'))
+  b.__tabsOutsideViewport(null, cases[0]).length === 0 && b.__tabsOutsideViewport(clip, null).length === 0
+    ? ok('标签条溢出：缺矩形时不崩（首帧量不到也能过）') : bad('缺矩形没兜住')
+
+  // 2) 源码：不再横向滚动、换成「…」入口
+  const shellAt = src.indexOf('tabsShell: {')
+  const shellSeg = shellAt < 0 ? '' : src.slice(shellAt, shellAt + 1400)
+  shellSeg && /tabsClip: \{[\s\S]{0,400}?overflow: 'hidden'/.test(shellSeg)
+    ? ok('标签条：裁切层用 overflow:hidden（压根没有滚动条轨道）') : bad('裁切层还在滚')
+  shellSeg && !/tabsClip: \{[\s\S]{0,400}?overflowX: 'auto'/.test(shellSeg)
+    ? ok('标签条：不再横向滚动（用户 2026-12-07 要求去掉滚动条）') : bad('裁切层仍是 overflowX:auto')
+  src.includes("className: 'ml-tabs-more'") && src.includes("className: 'ml-tabs-menu'")
+    ? ok('标签条：右侧「…」按钮 + 弹窗都在') : bad('「…」入口没渲染')
+  src.includes("tabsHidden.split(',').length") && src.includes('setTabsMenuOpen(!tabsMenuOpen)')
+    ? ok('标签条：「…」只列放不下的那几个，点一下切换文档') : bad('「…」列表逻辑不对')
+  src.includes('function tabsOutsideViewport(clipRect, items)') &&
+    src.includes('React.useEffect(function () {\n        revealTab(store.activeId)')
+    ? ok('标签条：每次渲染后重算 + 把当前标签滚进视野') : bad('重算/回到视野没接线')
+  src.includes('typeof ResizeObserver') && src.indexOf('observer.observe(clip)') > 0
+    ? ok('标签条：面板宽度变化（拖分割条）也会重算') : bad('没监听宽度变化')
+
+  // 3) SSR：窄面板下多个标签 + 「…」不报错，标签条本身不滚
+  globalThis.window.getBoundingClientRect = () => ({ left: 0, right: 0, width: 0, height: 0 })
+  const saved = { tabs: store.tabs, activeId: store.activeId, view: store.view }
+  store.view = 'workbench'
+  store.root = 'E:/proj/tabs'
+  store.tabs = ['a.tex', 'b.tex', 'c.tex'].map((name, i) => ({ id: 'tabs-' + i, rel: name, name, root: 'E:/proj/tabs', text: '' }))
+  store.activeId = 'tabs-0'
+  const html = ReactDOMServer.renderToStaticMarkup(React.createElement(slot.component, {}))
+  html.includes('ml-tabs-shell') && html.includes('ml-tabs-clip') && html.includes('ml-tabs-row')
+    ? ok('标签条：外壳 / 裁切层 / 标签行三层都渲染出来') : bad('标签条结构不对')
+  ;(html.match(/data-tab-id=/g) || []).length === 3
+    ? ok('标签条：每个标签都带 id（量溢出时按它回填清单）') : bad('标签没带 id')
+  html.indexOf('overflow:hidden') > 0 && html.indexOf('ml-tabs-more') < 0
+    ? ok('标签条：SSR 阶段还没量宽度 → 不凭空冒「…」（挂载后才出现）') : bad('初始就冒了「…」或没裁切')
+  store.tabs = saved.tabs
+  store.activeId = saved.activeId
+  store.view = saved.view
+} catch (error) {
+  bad('标签条测试抛错', String(error.message))
+}
+
 console.log(failures === 0 ? '\n全部通过' : `\n失败 ${failures} 项`)
 process.exit(failures === 0 ? 0 : 1)
