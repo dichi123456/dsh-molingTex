@@ -2236,8 +2236,24 @@ try {
     ['落到别的 tex 时先 openTab 再跳（否则跳错位置还显示成功）',
       bwd.includes('openTab(target.root, landed)')],
     ['找不到同名 PDF 时给出明确提示，不静默失败',
-      fwd.includes('还没编译出同名 PDF') && bwd.includes('还没编译出同名 PDF')]
+      fwd.includes('还没编译出同名 PDF') && bwd.includes('还没编译出同名 PDF')],
+    // 正向定位：目标 PDF 不在眼前那份时先切成活动标签，否则定位环画到别人身上、页码也跳不动
+    ['正向定位先确认目标 PDF 是活动标签（不然跳了也看不见）',
+      fwd.includes('openPdfTab(target.root, pdf)')],
+    // 反向定位：落到没打开过的 tex 时要等一帧再跳（openTab 后 CM 下一帧才 setDoc 完）
+    ['反向定位落到别的 tex：openTab 后补跳两次（rAF + 120ms）',
+      bwd.includes('requestAnimationFrame(doJump)') && bwd.includes('setTimeout(doJump, 120)')]
   ]
+
+  // 正向定位滚页：一次 scrollIntoView 定生死会落偏（目标页还是 lazy 图、高度没占住）
+  const focusEffect = src.slice(src.indexOf('正向定位后滚到目标页'), src.indexOf('打开 PDF 时落到上次看到的那一页'))
+  const retryScroll = /setTimeout\(jump, 120\)[\s\S]{0,80}?setTimeout\(jump, 400\)/.exec(focusEffect)
+  retryScroll && focusEffect.includes('restoringPageRef.current = true')
+    ? ok('正向定位滚页会补跳（立刻 + rAF + 120ms + 400ms，pageRefs 还没就绪也有第二次机会）')
+    : bad('正向定位滚页还是一次性的')
+  focusEffect.includes('pdfViewPage: page')
+    ? ok('补跳结束才清 pdfFocusPage 并把页码定下来（否则页码停在旧页）')
+    : bad('补跳结束时没定页码')
   for (const [label, passed] of wiring) passed ? ok(label) : bad(label)
 } catch (error) {
   bad('SyncTeX PDF 配对测试抛错', String(error.message))
@@ -5535,6 +5551,73 @@ try {
   store.view = saved.view
 } catch (error) {
   bad('标签条测试抛错', String(error.message))
+}
+
+console.log('\n47) PDF 目录默认折叠（用户 2026-12-08：只显示一级，点三角逐级展开）')
+try {
+  const b = bundle
+  const src = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const entries = [
+    { title: '第一章', level: 1, page: 1 },
+    { title: '1.1', level: 2, page: 2 },
+    { title: '1.1.1', level: 3, page: 3 },
+    { title: '1.2', level: 2, page: 4 },
+    { title: '第二章', level: 1, page: 9 }
+  ]
+
+  // 1) 纯函数：父条目 / 有无下级
+  const parents = entries.map((e, i) => b.__outlineParentIndex(entries, i)).join(',')
+  parents === '-1,0,1,0,-1'
+    ? ok('目录折叠：父条目按「前面最近一条 level 更小」算（无则 -1）') : bad('父条目算错', parents)
+  const inner = []
+  for (let i = 0; i < entries.length; i++) inner.push(b.__flattenPdfOutline(entries, b.__outlineAllCollapsed(entries))[i])
+  void inner
+
+  // 2) 默认折叠 = 只剩一级
+  const init = b.__outlineInitialCollapsed(entries)
+  const initRows = b.__flattenPdfOutline(entries, init)
+  initRows.map((r) => r.title).join('|') === '第一章|第二章'
+    ? ok('目录默认折叠：一进来只看到一级标题（子章节全收起）') : bad('默认没折到只剩一级', initRows.map((r) => r.title).join('|'))
+  initRows.every((r) => r.indent === 0) && initRows[0].hasChildren === true && initRows[0].collapsed === true &&
+    initRows[1].hasChildren === false
+    ? ok('目录默认折叠：有下级的一级行是 ▸ 收起态，没下级的留空位') : bad('一级行三角状态不对')
+
+  // 3) 点开一条只展开它自己（逐级）
+  const open0 = Object.assign({}, init)
+  delete open0[0]
+  b.__flattenPdfOutline(entries, open0).map((r) => r.title).join('|') === '第一章|1.1|1.2|第二章'
+    ? ok('目录展开：点第一章只露出它的直接下级（1.1.1 仍藏着）') : bad('展开一级漏出更深层')
+  const open01 = Object.assign({}, open0)
+  delete open01[1]
+  b.__flattenPdfOutline(entries, open01).map((r) => r.title).join('|') === '第一章|1.1|1.1.1|1.2|第二章'
+    ? ok('目录展开：再点 1.1 才露出 1.1.1（逐级展开）') : bad('二级展开不对')
+  b.__flattenPdfOutline(entries, open01)[2].indent === 2
+    ? ok('目录展开：缩进按「比最浅一级深几级」算') : bad('缩进不对')
+
+  // 4) 全部展开 / 全部收起
+  b.__flattenPdfOutline(entries, b.__outlineAllExpanded()).length === 5
+    ? ok('目录「全部展开」：5 条全露') : bad('全部展开没露全')
+  b.__flattenPdfOutline(entries, b.__outlineAllCollapsed(entries)).length === 2
+    ? ok('目录「全部收起」：只剩一级两条') : bad('全部收起没折干净')
+
+  // 5) 空 / 缺字段不崩
+  b.__flattenPdfOutline(null, null).length === 0 && b.__outlineInitialCollapsed(null) &&
+    Object.keys(b.__outlineInitialCollapsed(null)).length === 0
+    ? ok('目录折叠：空清单 / 缺 collapsed 不崩') : bad('空清单崩了')
+
+  // 6) 接线：三角只折叠不跳页、两个总开关、默认状态在开面板时重置
+  const toggleWired = /ml-pdf-outline-toggle[\s\S]{0,600}?event\.stopPropagation\(\)[\s\S]{0,200}?togglePdfOutlineFold/.test(src)
+  toggleWired
+    ? ok('目录折叠：点三角先 stopPropagation（不顺手跳页）再折叠') : bad('三角会连带跳页')
+  src.includes("ml-pdf-outline-expand-btn") && src.includes("ml-pdf-outline-collapse-btn") &&
+    src.includes('setPdfOutlineAll(false)') && src.includes('setPdfOutlineAll(true)')
+    ? ok('目录折叠：头部「展开 / 收起」两个总开关都接线') : bad('总开关没接上')
+  src.includes('pdfOutlineCollapsed: outlineInitialCollapsed(entries)')
+    ? ok('目录折叠：每次打开目录都重置成默认折叠（不记上次的展开态）') : bad('开目录没重置折叠态')
+  src.includes('flattenPdfOutline(store.pdfOutline, store.pdfOutlineCollapsed)')
+    ? ok('目录折叠：渲染走 flattenPdfOutline（界面只管画）') : bad('渲染没走摊平函数')
+} catch (error) {
+  bad('PDF 目录默认折叠测试抛错', String(error.message))
 }
 
 console.log(failures === 0 ? '\n全部通过' : `\n失败 ${failures} 项`)

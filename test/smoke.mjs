@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { apply } from '../lib/index.js'
-import { parseTexRootComment, pickLatexEngine, pdfHasObjectStream, prepareFigureShadow } from '../lib/latex.js'
+import { compileDocument, parseTexRootComment, pickLatexEngine, pdfHasObjectStream, prepareFigureShadow } from '../lib/latex.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const fixtures = join(here, 'fixtures')
@@ -436,6 +436,15 @@ if (fullMode) {
       ? ok('手动 clean 撤标记：第一次 true、再撤 false')
       : bad('clearAuxDirty 幂等性不对')
 
+    // 章节级辅助文件在子目录里（content/chap01.aux）：要按相对路径清，别被 basename 拍平
+    mkdirSync(join(dir, 'content'), { recursive: true })
+    writeFileSync(join(dir, 'content', 'chap01.aux'), '\\relax\n\\@writefile{toc}{半截')
+    markAuxDirty(main, ['content/chap01.aux'])
+    const subRecovered = recoverDirtyAux(main)
+    subRecovered.length === 1 && !existsSync(join(dir, 'content', 'chap01.aux'))
+      ? ok('子目录里的章节 .aux 也清得掉（按相对路径，不拍平到主目录）')
+      : bad('子目录 .aux 没清掉', JSON.stringify(subRecovered))
+
     writeFileSync(join(dir, 'main.aux'), 'x')
     markAuxDirty(join(dir, 'MAIN.TEX'), ['main.aux'])
     isAuxDirty(main) !== null
@@ -444,15 +453,60 @@ if (fullMode) {
     recoverDirtyAux(main)
     rmSync(dir, { recursive: true, force: true })
 
+    // 真编译跑一遍完整回合：把 .aux 截断在宏中间 → 下一趟必然编不过，
+    // 而这一趟「读到坏 aux 就退出」，自己根本没写过它（mtime 没变），
+    // 光看「这一趟写过谁」认不出来 → 必须靠日志认出坏的是哪个 aux。
+    const status = await call('latex_status', {})
+    const binDir = status && status.value && status.value.binDir ? status.value.binDir : ''
+    if (!binDir) {
+      console.log('     （没探测到 TeX 发行版，跳过真编译回合）')
+    } else {
+      const proj = mkdtempSync(join(tmpdir(), 'moling-auxdirty-'))
+      const mainTex = join(proj, 'main.tex')
+      writeFileSync(mainTex, [
+        '\\documentclass{article}',
+        '\\begin{document}',
+        'root',
+        '\\end{document}',
+        ''
+      ].join('\n'))
+      const opts = { filePath: mainTex, engine: 'pdflatex', mode: 'once', texlivePath: binDir }
+      const first = await compileDocument(opts)
+      first.success
+        ? ok('回合 1：先编通一次（留下一份正常的 aux）')
+        : bad('回合 1 没编通', JSON.stringify(first.errors).slice(0, 200))
+      const auxFile = join(proj, 'main.aux')
+      const good = readFileSync(auxFile, 'utf8')
+      writeFileSync(auxFile, good.slice(0, Math.max(20, Math.floor(good.length * 0.5))))
+      const second = await compileDocument(opts)
+      !second.success
+        ? ok('回合 2：aux 被截断后确实编不过（用户遇到的现场）')
+        : bad('截断 aux 居然还编通了')
+      const marked = isAuxDirty(mainTex)
+      marked && marked.files.includes('main.aux')
+        ? ok('回合 2：失败后把日志点名的 main.aux 记成脏（不再只看 mtime）')
+        : bad('坏 aux 没被记成脏', JSON.stringify(marked))
+      const third = await compileDocument(opts)
+      third.success && third.recovered.includes('main.aux')
+        ? ok('回合 3：不用手点「从头编译」，下一趟自己清掉脏 aux 就编通了')
+        : bad('回合 3 还得手动清理', 'success=' + third.success + ' recovered=' + JSON.stringify(third.recovered))
+      rmSync(proj, { recursive: true, force: true })
+    }
+
     // 接线：失败分支标脏、成功分支撤标记、开编前先恢复
     const src = readFileSync(new URL('../lib/latex.js', import.meta.url), 'utf8')
     src.indexOf('const recovered = mode === \'clean\' ? [] : recoverDirtyAux(filePath)') >= 0
       ? ok('开编前先恢复上次的脏文件（clean 模式跳过，它本来就全清）')
       : bad('开编前没调 recoverDirtyAux')
-    const markBlock = /if \(!success && auxDamageLikely\(lastLog, aborted\)\) \{[\s\S]{0,200}?markAuxDirty\(filePath, damaged\)/.exec(src)
+    // 判据从「像半路中断」放宽到「只要没编通」：.aux 被截断在宏中间时日志里只有一句
+    // 普通排版错误，以前不算中断 → 不标脏 → 下一趟继续读半截 .aux，每次都得手点从头编译。
+    const markBlock = /if \(!success\) \{[\s\S]{0,300}?markAuxDirty\(filePath, damaged\)/.exec(src)
     markBlock
-      ? ok('失败且像半路中断 → 标记这一趟写坏的辅助文件')
+      ? ok('只要没编通就标记这一趟写坏的辅助文件（不再只认半路中断）')
       : bad('失败分支没标脏')
+    src.indexOf('if (!success && auxDamageLikely(lastLog, aborted))') < 0
+      ? ok('不再用 auxDamageLikely 把关失败标脏（普通排版错误也要标）')
+      : bad('失败标脏还被 auxDamageLikely 卡着')
     const clearOnSuccess = /else if \(success\) \{[\s\S]{0,80}?clearAuxDirty\(filePath\)/.exec(src)
     clearOnSuccess
       ? ok('编通了就撤掉旧标记')
@@ -472,6 +526,13 @@ if (fullMode) {
     indexSrc.indexOf("'recovered'") >= 0
       ? ok('schema 也声明了 recovered')
       : bad('schema 缺 recovered')
+    // synctex.exe 在中文 Windows 上吐 GBK：按 UTF-8 解出来的中文路径全是 U+FFFD，
+    // 客户端就永远匹配不到文件 → 点 PDF 只会在已打开的 tex 之间来回滚。
+    const synctexSrc = readFileSync(new URL('../lib/synctex.js', import.meta.url), 'utf8')
+    const gbkArg = synctexSrc.slice(synctexSrc.indexOf('runProcess(bin, args'))
+    gbkArg.indexOf("encoding: 'gbk'") >= 0 && gbkArg.indexOf("encoding: 'gbk'") < 120
+      ? ok('synctex 输出按 GBK 解码（中文路径才对得上）')
+      : bad('synctex 还用 UTF-8 解输出')
   } catch (error) {
     bad('辅助文件脏标记测试抛错', String(error.message))
   }
