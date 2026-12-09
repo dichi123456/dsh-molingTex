@@ -518,6 +518,19 @@ console.log('5) 编译 → PDF → 清理')
         : bad('synctex 反向', JSON.stringify(backward.json).slice(0, 160))
     }
 
+    // v2.0.4：宿主把实际用的那份 PDF 回给客户端。父目录当工程根 / 主文档在子目录时
+    // 客户端自己猜不出来，不能拿猜测值去开关标签。
+    forwardValue && forwardValue.pdf === value.pdfRel
+      ? ok('synctex 回传实际用的 PDF（客户端据此切标签）', String(forwardValue.pdf))
+      : bad('synctex 没回传实际用的 PDF', JSON.stringify(forwardValue && forwardValue.pdf))
+
+    // 客户端猜不出 PDF 时不再提前放弃，改成压根不传 pdf —— 宿主自己 findMainTex 找主文档那份
+    const autoPdf = await call('POST', 'synctex', { direction: 'forward', root: fixtures, file: 'hello-en.tex', line: 6 })
+    const autoValue = autoPdf.json && autoPdf.json.ok ? autoPdf.json.value : null
+    autoValue && autoValue.success && autoValue.pdf === value.pdfRel
+      ? ok('不传 pdf 也能定位（宿主自己找主文档 PDF）', String(autoValue.pdf))
+      : bad('不传 pdf 就定位不了', JSON.stringify(autoPdf.json).slice(0, 160))
+
     const noPdf = await call('POST', 'synctex', {
       direction: 'forward', root: fixtures, file: 'hello-en.tex', pdf: 'missing.pdf', line: 1
     })

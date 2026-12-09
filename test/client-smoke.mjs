@@ -2235,11 +2235,14 @@ try {
     ['反向定位按 data.file 判断落到了哪个文件', bwd.includes('relFromSynctexFile(target.root, data.file, state.files)')],
     ['落到别的 tex 时先 openTab 再跳（否则跳错位置还显示成功）',
       bwd.includes('openTab(target.root, landed)')],
-    ['找不到同名 PDF 时给出明确提示，不静默失败',
-      fwd.includes('还没编译出同名 PDF') && bwd.includes('还没编译出同名 PDF')],
+    // v2.0.4：pdf 猜不出来也必须照发请求 —— 宿主自己会 findMainTex 找主文档 PDF。
+    // 以前在这里 return，用户报的「父目录当工程根 → 点 PDF 一点反应都没有」就是这条路。
+    ['猜不出 PDF 也照发定位请求（交给宿主 findMainTex，不再提前 return）',
+      fwd.includes('resolveSyncPdf(target, pdf)') && bwd.includes('resolveSyncPdf(target, pdf)') &&
+        !fwd.includes('还没编译出同名 PDF') && !bwd.includes('还没编译出同名 PDF')],
     // 正向定位：目标 PDF 不在眼前那份时先切成活动标签，否则定位环画到别人身上、页码也跳不动
     ['正向定位先确认目标 PDF 是活动标签（不然跳了也看不见）',
-      fwd.includes('openPdfTab(target.root, pdf)')],
+      fwd.includes('openPdfTab(target.root, used)') && fwd.includes("String((data && data.pdf) || '')")],
     // 反向定位：落到没打开过的 tex 时要等一帧再跳（openTab 后 CM 下一帧才 setDoc 完）
     ['反向定位落到别的 tex：openTab 后补跳两次（rAF + 120ms）',
       bwd.includes('requestAnimationFrame(doJump)') && bwd.includes('setTimeout(doJump, 120)')]
@@ -2255,6 +2258,27 @@ try {
     ? ok('补跳结束才清 pdfFocusPage 并把页码定下来（否则页码停在旧页）')
     : bad('补跳结束时没定页码')
   for (const [label, passed] of wiring) passed ? ok(label) : bad(label)
+
+  // ---- 兜底：本地猜不出主文档时改走宿主 main-tex（父目录当工程根的典型场景）----
+  const resolvePdf = bundle.__resolveSyncPdf
+  const fallbackChecks = [
+    ['本地已算出 PDF 时直接用，不发请求', typeof resolvePdf === 'function'],
+    ['只显示 PDF 模式跳转会切回拆分视图（否则跳了看不见）',
+      /if \(state\.layoutMode === 'pdf'\) \{[\s\S]{0,60}?next\.layoutMode = 'split'/.test(src)],
+    ['原生渲染 / 回退 iframe 的标题写明「点页面不定位」',
+      src.includes('原生渲染下点页面不定位源码') && src.includes('点页面不定位源码')],
+    ['宿主 synctex 把实际用的 PDF 回给客户端（客户端不再自己猜着开关标签）',
+      readFileSync(new URL('../lib/server.js', import.meta.url), 'utf8').includes("pdfRelUsed = relative(root, pdfPath).split(sep).join('/')")]
+  ]
+  for (const [label, passed] of fallbackChecks) passed ? ok(label) : bad(label)
+
+  // 有 PDF 时绝不发 main-tex 请求（正常路径零额外往返）
+  try {
+    await resolvePdf({ root: 'E:/p', rel: 'a.tex' }, 'sub/main.pdf')
+      .then(v => v === 'sub/main.pdf' ? ok('已算出 PDF 时 resolveSyncPdf 原样返回（不多打一次端点）') : bad('已算出 PDF 时被改写', v))
+  } catch (error) {
+    bad('resolveSyncPdf 正常路径抛错', String(error.message))
+  }
 } catch (error) {
   bad('SyncTeX PDF 配对测试抛错', String(error.message))
 }

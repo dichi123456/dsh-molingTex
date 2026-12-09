@@ -17,7 +17,7 @@ github:dichi123456/dsh-molingTex
 ### 指定版本（Release 安装包）
 
 ```
-plugin_manager install_bundle  https://github.com/dichi123456/dsh-molingTex/releases/download/v2.0.3/dsh-plugin-moling-latex-2.0.3.tgz
+plugin_manager install_bundle  https://github.com/dichi123456/dsh-molingTex/releases/download/v2.0.4/dsh-plugin-moling-latex-2.0.4.tgz
 ```
 
 ### 本地目录
@@ -129,6 +129,8 @@ plugin_manager install_bundle  <本仓库本地路径>
 - 浏览器硬限制（四条，绕不过去）：① 观众窗的**全屏必须由那个窗口自己点一下**触发（浏览器安全策略，点按钮或点画面都算，但这一次手势躲不掉），主窗里按 `F` 管不到外部窗口；② 放映中弹系统弹窗 / 抢焦点可能把全屏踢掉，再点一次即可；③ 刷新 DSH 页面或切会话会断放映（这是刷新本身，观众页会显示「放映已结束」）；④ 讲稿层跟着面板卸载一起拆掉，不会残留在页面上。
 
 **SyncTeX 双向定位**：编辑器右键「定位到 PDF 位置」→ 源码行跳到 PDF 对应页并画黄圈；PDF 上单击 → 跳回源码行（**文件树/提纲等浮层会自动收起，目标行闪一下绿**，不会"跳了却看不出来"）；结果显示在底部状态栏，失败也一定会说明原因。
+
+**v2.0.4 起更稳**：主文档**交给宿主判定**（`main-tex` 端点会扫全项目，也认 `% !TeX root`），所以「工程根是父目录、主文档在子目录」这种用法照样能定位 —— 以前客户端只在已打开的标签里找、找不到就判定「还没编译出同名 PDF」，**请求根本不发**，观感就是点 PDF 没反应。猜不出 PDF 也不再提前返回：宿主的 synctex 端点自己会找主文档那份 PDF，并把**实际用的 PDF** 回传给面板，标签跟着切对。另外「仅 PDF」布局下跳转会**自动切回拆分视图**（否则编辑器是 `display:none`，跳了也看不见）。原生渲染 / 回退 iframe 这两种显示模式下 iframe 跨文档拿不到 PDF 坐标，标题会明说「点页面不定位源码」，不装作能用。
 
 **与对话框联动**
 
