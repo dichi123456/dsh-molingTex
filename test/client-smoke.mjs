@@ -5111,7 +5111,11 @@ try {
   src.includes('scope: quickScope')
     ? ok('多文件：按章快速编译的 scope 会传给宿主') : bad('多文件：scope 没传')
   ;/var mainInfo = resolveMainDocument\(tab, files, state\.tabs\)/.test(src)
-    ? ok('多文件：pdfRelForTab 也会退回主文档的 PDF') : bad('多文件：PDF 关联没回退')
+    ? ok('多文件：pdfRelForTab 仍走主文档解析') : bad('多文件：PDF 关联没接主文档')
+  ;/\.split\('\/'\)\.pop\(\) \+ '\.pdf'/.test(src)
+    ? ok('多文件：pdfRelForTab 优先子文件独立 PDF') : bad('多文件：独立 PDF 没优先')
+  ;/mainRel\.toLowerCase\(\) !== rel\.toLowerCase\(\)/.test(src)
+    ? ok('多文件：resolveSyncPdf 也优先子文件独立 PDF') : bad('多文件：resolveSyncPdf 没优先独立 PDF')
 ;  (function () {
     if (typeof b.__resolveMainDocument !== 'function') return false
     // 子目录主文档：doc/thesis.tex 引 chapters/intro（路径相对主文档目录）
@@ -5575,6 +5579,53 @@ try {
   store.view = saved.view
 } catch (error) {
   bad('标签条测试抛错', String(error.message))
+}
+
+console.log('\n46.5) 标签拖拽排序（用户 2026-12-10：拖动调整标签位置，顺序持久化）')
+try {
+  const b = bundle
+  const store = b.__store
+  const saved = { tabs: store.tabs, activeId: store.activeId }
+  store.root = 'E:/proj/drag'
+  store.tabs = ['a.tex', 'b.tex', 'c.tex', 'd.tex'].map((rel, i) => ({ id: 'drag-' + i, rel, name: rel, root: 'E:/proj/drag', text: '' }))
+  store.activeId = 'drag-2'   // 拖拽只动顺序，不该切标签
+  const rels = () => store.tabs.map((t) => t.rel).join(',')
+
+  // 1) 前移：把 c（下标 2）拖到下标 0
+  b.__reorderTabs('drag-2', 0)
+  rels() === 'c.tex,a.tex,b.tex,d.tex' && store.activeId === 'drag-2'
+    ? ok('拖拽排序：前移到首位，activeId 不动') : bad('前移不对', rels() + ' / ' + store.activeId)
+
+  // 2) 后移：把 b（drag-1，下标 2）拖到末尾（越界夹到末尾）
+  b.__reorderTabs('drag-1', 99)
+  rels() === 'c.tex,a.tex,d.tex,b.tex' && store.activeId === 'drag-2'
+    ? ok('拖拽排序：后移越界夹到末尾，activeId 不动') : bad('后移不对', rels())
+
+  // 3) 拖到中间：把 d（drag-3，下标 2）拖到下标 1
+  b.__reorderTabs('drag-3', 1)
+  rels() === 'c.tex,d.tex,a.tex,b.tex'
+    ? ok('拖拽排序：拖到中间位置') : bad('中间插入不对', rels())
+
+  // 4) 拖到原下标（顺序不变）、找不到的 id（不动）
+  b.__reorderTabs('drag-2', 2)
+  b.__reorderTabs('drag-nope', 0)
+  rels() === 'd.tex,a.tex,c.tex,b.tex'
+    ? ok('拖拽排序：原位 / 找不到 id 都不动') : bad('原样判定失败', rels())
+
+  // 5) 渲染层接线：标签带 draggable + 拖拽事件、行接 dragover
+  const src = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const rowAt = src.indexOf("onDragOver: onTabDragOver")
+  rowAt > 0 && src.indexOf('draggable: true', rowAt) > 0 &&
+    src.indexOf('onDragStart: function (event) { onTabDragStart(event, item) }', rowAt) > 0 &&
+    src.indexOf('onDrop: onTabDrop', rowAt) > 0
+    ? ok('拖拽排序：标签带 draggable + 三件套事件接线') : bad('拖拽事件没接线')
+  src.includes('function reorderTabs(fromId, toIndex)') && src.includes('exports.__reorderTabs = reorderTabs')
+    ? ok('拖拽排序：reorderTabs 已实现并导出') : bad('reorderTabs 没导出')
+
+  store.tabs = saved.tabs
+  store.activeId = saved.activeId
+} catch (error) {
+  bad('拖拽排序测试抛错', String(error.message))
 }
 
 console.log('\n47) PDF 目录默认折叠（用户 2026-12-08：只显示一级，点三角逐级展开）')

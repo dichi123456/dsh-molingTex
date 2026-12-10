@@ -17,7 +17,7 @@ github:dichi123456/dsh-molingTex
 ### 指定版本（Release 安装包）
 
 ```
-plugin_manager install_bundle  https://github.com/dichi123456/dsh-molingTex/releases/download/v2.0.4/dsh-plugin-moling-latex-2.0.4.tgz
+plugin_manager install_bundle  https://github.com/dichi123456/dsh-molingTex/releases/download/v2.0.5/dsh-plugin-moling-latex-2.0.5.tgz
 ```
 
 ### 本地目录
@@ -131,6 +131,8 @@ plugin_manager install_bundle  <本仓库本地路径>
 **SyncTeX 双向定位**：编辑器右键「定位到 PDF 位置」→ 源码行跳到 PDF 对应页并画黄圈；PDF 上单击 → 跳回源码行（**文件树/提纲等浮层会自动收起，目标行闪一下绿**，不会"跳了却看不出来"）；结果显示在底部状态栏，失败也一定会说明原因。
 
 **v2.0.4 起更稳**：主文档**交给宿主判定**（`main-tex` 端点会扫全项目，也认 `% !TeX root`），所以「工程根是父目录、主文档在子目录」这种用法照样能定位 —— 以前客户端只在已打开的标签里找、找不到就判定「还没编译出同名 PDF」，**请求根本不发**，观感就是点 PDF 没反应。猜不出 PDF 也不再提前返回：宿主的 synctex 端点自己会找主文档那份 PDF，并把**实际用的 PDF** 回传给面板，标签跟着切对。另外「仅 PDF」布局下跳转会**自动切回拆分视图**（否则编辑器是 `display:none`，跳了也看不见）。原生渲染 / 回退 iframe 这两种显示模式下 iframe 跨文档拿不到 PDF 坐标，标题会明说「点页面不定位源码」，不装作能用。
+
+**v2.0.5 起子文件独立成 PDF**：多级工程里编辑 `\include` 的子文件再编译，产物从「main.pdf 里变」改成**输出子文件自己的 `<子文件基名>.pdf`**（如 `chap02.pdf`），`main.pdf` 不再被覆盖；编译方式不变（仍是主文档 + `\includeonly{子文件}`，所以带主文档导言与页面样式、只看这一章）。PDF 预览、SyncTeX 双向定位、编译完成刷新都自动跟着用这份独立 PDF。两点已知限制：**latexmk 引擎下不生效**（仍覆盖 main.pdf），`clean` 按钮只清章节级辅助文件、不清理主目录下新产出的 `<子文件基名>.aux`。
 
 **与对话框联动**
 
