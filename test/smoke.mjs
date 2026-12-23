@@ -12,6 +12,8 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { apply } from '../lib/index.js'
+import { API_PREFIX } from '../lib/server.js'
+import { PRESENT_PREFIX } from '../lib/present.js'
 import { compileDocument, parseTexRootComment, pickLatexEngine, pdfHasObjectStream, prepareFigureShadow } from '../lib/latex.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -673,6 +675,55 @@ if (fullMode) {
   for (const name of ['hello-zh.aux', 'hello-zh.log', 'hello-zh.out', 'hello-zh.synctex.gz', 'hello-zh.pdf', 'hello-en.pdf']) {
     try { rmSync(join(fixtures, name), { force: true }) } catch { /* 忽略 */ }
   }
+}
+
+console.log('17) HTTP 路由的认证声明（观众页开在系统浏览器里，没有面板 Cookie）')
+{
+  const routes = []
+  const routeCtx = {
+    tools: { register: () => () => {} },
+    get: () => undefined,
+    on: () => () => {},
+    inject(services, callback) {
+      if (!services.includes('webServer')) return
+      callback({
+        webServer: {
+          register(route) {
+            routes.push(route)
+            return () => {}
+          }
+        },
+        effect(fn) {
+          const dispose = fn()
+          return () => { if (typeof dispose === 'function') dispose() }
+        }
+      })
+    }
+  }
+  apply(routeCtx, {})
+  const present = routes.find((route) => route.path === PRESENT_PREFIX)
+  const api = routes.find((route) => route.path === API_PREFIX)
+  const decide = (rule, method, pathname) => (typeof rule === 'function'
+    ? rule({ method, url: new URL('http://127.0.0.1:1' + pathname) })
+    : rule)
+  present && present.auth === 'anonymous'
+    ? ok('观众页前缀声明 anonymous（否则系统浏览器 401）')
+    : bad('观众页前缀没声明 anonymous', JSON.stringify(present && present.auth))
+  api && typeof api.auth === 'function'
+    ? ok('面板 API 用策略函数（不是整段放开）')
+    : bad('面板 API 没走 auth 策略函数', typeof (api && api.auth))
+  decide(api && api.auth, 'GET', API_PREFIX + '/pdf-page') === 'anonymous'
+    ? ok('放映取图 pdf-page 允许匿名 GET')
+    : bad('pdf-page 仍被认证拦住')
+  decide(api && api.auth, 'POST', API_PREFIX + '/pdf-page') === 'required'
+    ? ok('pdf-page 的非 GET 仍要求认证')
+    : bad('pdf-page 把 POST 也放开了')
+  decide(api && api.auth, 'POST', API_PREFIX + '/write-file') === 'required'
+    ? ok('写文件等 POST 仍要求认证')
+    : bad('面板 API 写操作被匿名放开')
+  decide(api && api.auth, 'GET', API_PREFIX + '/read-file') === 'required'
+    ? ok('读源码仍要求认证')
+    : bad('读源码被匿名放开')
 }
 
 console.log(failures === 0 ? '\n全部通过' : `\n失败 ${failures} 项`)

@@ -2231,14 +2231,22 @@ try {
   const wiring = [
     ['正向定位按 tab 选 PDF（不再盲传 store.pdfRel）',
       fwd.includes('pdfRelForTab(target, state.files, state.pdfRel)') && !/pdf:\s*store\.pdfRel/.test(fwd)],
-    ['反向定位按 tab 选 PDF', bwd.includes('pdfRelForTab(target, state.files, state.pdfRel)') && !/pdf:\s*store\.pdfRel/.test(bwd)],
+    // v2.0.5+：反向定位（点 PDF）改用「当前显示的 PDF」（state.pdfRel），不再拿活动 tex 标签反推。
+    // 多级 tex 工程里活动标签可能是 main.tex、屏幕显示的是按章编出的 chap02.pdf，反推必选错 PDF。
+    ['反向定位用当前显示的 PDF（不再按活动 tex 标签反推）',
+      bwd.includes('state.pdfRel') && bwd.includes('state.pdfRoot || target.root') &&
+      bwd.includes('direction: \'backward\'') && bwd.includes('pdf: displayedPdf') &&
+      !bwd.includes('pdfRelForTab(target, state.files, state.pdfRel)')],
     ['反向定位按 data.file 判断落到了哪个文件', bwd.includes('relFromSynctexFile(target.root, data.file, state.files)')],
     ['落到别的 tex 时先 openTab 再跳（否则跳错位置还显示成功）',
       bwd.includes('openTab(target.root, landed)')],
     // v2.0.4：pdf 猜不出来也必须照发请求 —— 宿主自己会 findMainTex 找主文档 PDF。
     // 以前在这里 return，用户报的「父目录当工程根 → 点 PDF 一点反应都没有」就是这条路。
-    ['猜不出 PDF 也照发定位请求（交给宿主 findMainTex，不再提前 return）',
-      fwd.includes('resolveSyncPdf(target, pdf)') && bwd.includes('resolveSyncPdf(target, pdf)') &&
+    // v2.0.5+：正向定位 pdf 猜不出仍照发（宿主 findMainTex 兜底）；反向定位已改为直接
+    // 用「当前显示的 PDF」，猜不出则明确提示「先编译一次」，不再 resolveSyncPdf 反推。
+    ['猜不出 PDF 也照发定位请求（正向交宿主；反向用当前显示 PDF + 明确提示）',
+      fwd.includes('resolveSyncPdf(target, pdf)') &&
+        bwd.includes('右栏还没有打开的 PDF') &&
         !fwd.includes('还没编译出同名 PDF') && !bwd.includes('还没编译出同名 PDF')],
     // 正向定位：目标 PDF 不在眼前那份时先切成活动标签，否则定位环画到别人身上、页码也跳不动
     ['正向定位先确认目标 PDF 是活动标签（不然跳了也看不见）',
@@ -2717,8 +2725,15 @@ try {
         /primitives\.MarkdownText \? primitives\.MarkdownText : null/.test(src)],
     ['md 预览整块替换编辑区（不是右栏第三栏）',
       /if \(isMarkdownTab\(tab\) && tab\.mdPreview\) return h\(MarkdownPreview/.test(src)],
-    ['预览组件把文本喂给 DSH 的 MarkdownText',
-      /h\(MarkdownText, \{ text: text \}\)/.test(src)],
+    ['预览组件把文本喂给 DSH 的 MarkdownText，且 md 预览带必填 labels',
+      /h\(MarkdownText, \{ text: text, labels: MARKDOWN_LABELS \}\)/.test(src)],
+    ['公式预览的 MarkdownText 也带必填 labels',
+      /h\(MarkdownText, \{ text: src, labels: MARKDOWN_LABELS \}\)/.test(src)],
+    ['MarkdownText labels 结构齐全（code.copyLabel/copiedLabel + footnotes）',
+      /var MARKDOWN_LABELS = \{[\s\S]{0,240}?copyLabel: '复制'[\s\S]{0,120}?copiedLabel: '已复制'[\s\S]{0,80}?footnotes: '脚注'[\s\S]{0,40}?\}/.test(src)],
+    ['MarkdownText 的两个调用都没有漏传 labels',
+      (src.match(/h\(MarkdownText, \{/g) || []).length === 2 &&
+        (src.match(/h\(MarkdownText, \{ text: (?:text|src), labels: MARKDOWN_LABELS \}\)/g) || []).length === 2],
     ['只有 md 才认渲染预览（tex 不受影响）',
       /\.\(md\|markdown\)\$/i.test(src) || /\(md\|markdown\)\$\/i\.test\(String\(tab\.rel/.test(src)],
     // 打开 md 默认进预览（纯字符串包含：正则里那串转义太容易写错）
@@ -2737,6 +2752,59 @@ try {
   for (const [label, passed] of wiring) passed ? ok(label) : bad(label)
 } catch (error) {
   bad('会话隔离测试抛错', String(error.message))
+}
+
+// 回归（2026-12-22）：DSH 的 MarkdownText 必填 labels。没传的话 code 节点在
+// renderCode 读 context.labels.code 抛 TypeError，PaneBoundary 整块变错误页。
+// 用一个「缺 labels 就抛」的替身真渲染 md 预览 + 公式预览，确认现在都带齐了。
+try {
+  const mdLabelsSeen = []
+  function RequiredLabelsMarkdownText(props) {
+    mdLabelsSeen.push(props)
+    if (!props || !props.labels || !props.labels.code ||
+      typeof props.labels.code.copyLabel !== 'string' ||
+      typeof props.labels.code.copiedLabel !== 'string' ||
+      typeof props.labels.footnotes !== 'string') {
+      throw new TypeError("Cannot read properties of undefined (reading 'code')")
+    }
+    return React.createElement('div', { className: 'ml-fake-markdown' }, props.text)
+  }
+  const mdLabelsBundle = registration.factory(function (spec) {
+    if (spec === 'react') return React
+    if (spec === '@deepseek-ai/dsh-client-ui-primitives') return { MarkdownText: RequiredLabelsMarkdownText }
+    throw new Error(`client bundle 不该 require ${spec}`)
+  })
+  const mdLabelsTab = {
+    id: 'md-labels-1', root: 'E:/proj-markdown-labels', rel: 'notes.md', name: 'notes.md',
+    text: ['# 标题', '', '```js', 'console.log(1)', '```', '', '脚注[^a]', '', '[^a]: 说明'].join('\n'),
+    dirty: false, mdPreview: true
+  }
+  try {
+    const mdLabelsHtml = ReactDOMServer.renderToStaticMarkup(
+      React.createElement(mdLabelsBundle.__MarkdownPreview, { tab: mdLabelsTab }))
+    const mdLabelsCall = mdLabelsSeen.find((p) => String(p.text).startsWith('# 标题'))
+    mdLabelsHtml.includes('ml-fake-markdown') && mdLabelsCall
+      ? ok('MarkdownText 必填 labels 回归：md 预览有 code 节点时不再抛 reading-code')
+      : bad('MarkdownText 必填 labels 回归：md 预览没有走到替身', String(mdLabelsHtml.length))
+    mdLabelsCall && mdLabelsCall.labels.code.copyLabel === '复制' && mdLabelsCall.labels.code.copiedLabel === '已复制' && mdLabelsCall.labels.footnotes === '脚注'
+      ? ok('MarkdownText 必填 labels 回归：md 预览传齐 code 与 footnotes 文案') : bad('md 预览 labels 不齐')
+  } catch (error) {
+    bad('MarkdownText 必填 labels 回归：md 预览仍然抛错', String(error.message))
+  }
+  try {
+    const mdLabelsMathHtml = ReactDOMServer.renderToStaticMarkup(
+      React.createElement(mdLabelsBundle.__MathPreviewPanel, { store: { mathPreviewSrc: '$$x^2$$' } }))
+    const mdLabelsMathCall = mdLabelsSeen.find((p) => p.text === '$$x^2$$')
+    mdLabelsMathHtml.includes('ml-math-panel') && mdLabelsMathHtml.includes('ml-fake-markdown') && mdLabelsMathCall
+      ? ok('MarkdownText 必填 labels 回归：公式预览也带齐 labels，不再抛错')
+      : bad('MarkdownText 必填 labels 回归：公式预览没走到替身', String(mdLabelsMathHtml.length))
+    mdLabelsMathCall && mdLabelsSeen[0] && mdLabelsMathCall.labels === mdLabelsSeen[0].labels
+      ? ok('MarkdownText 必填 labels 回归：两处共用模块级稳定 labels') : bad('labels 不是同一个稳定对象')
+  } catch (error) {
+    bad('MarkdownText 必填 labels 回归：公式预览仍然抛错', String(error.message))
+  }
+} catch (error) {
+  bad('MarkdownText 必填 labels 回归测试抛错', String(error.message))
 }
 
 console.log('32) 查找 / 替换（照搬桌面版：两行面板 + Aa/.* + 环绕 + $1 展开）')
@@ -3179,6 +3247,13 @@ try {
     ['PageDown 下一页', (() => { const r = press(base, 'PageDown'); return r.state.page === 6 })()],
     ['← 上一页', (() => { const r = press(base, 'ArrowLeft'); return r.action === 'prev' && r.state.page === 4 })()],
     ['Backspace 上一页（不退出）', (() => { const r = press(base, 'Backspace'); return r.action === 'prev' && r.state.page === 4 })()],
+    // 上下键也翻页（用户要求：↓ 向前、↑ 向后），Shift 同样走 10 页
+    ['↓ 下一页', (() => { const r = press(base, 'ArrowDown'); return r.action === 'next' && r.state.page === 6 })()],
+    ['↑ 上一页', (() => { const r = press(base, 'ArrowUp'); return r.action === 'prev' && r.state.page === 4 })()],
+    ['Shift + ↓ 一次走 10 页', (() => { const r = press(base, 'Shift+ArrowDown'); return r.action === 'next' && r.state.page === 15 })()],
+    ['Shift + ↑ 一次退 10 页（越过首页也停住）', (() => { const r = press(base, 'Shift+ArrowUp'); return r.state.page === 1 && r.action === 'prev' })()],
+    ['末页再按 ↓ 不越界', (() => { const r = press({ page: 20, total: 20 }, 'ArrowDown'); return r.state.page === 20 && r.action === 'end' })()],
+    ['首页再按 ↑ 不越界', (() => { const r = press({ page: 1, total: 20 }, 'ArrowUp'); return r.state.page === 1 && r.action === 'start' })()],
     ['Shift + → 一次走 10 页', (() => { const r = press(base, 'Shift+ArrowRight'); return r.state.page === 15 })()],
     ['Shift + ← 一次退 10 页（越过首页就停在首页）', (() => { const r = press(base, 'Shift+ArrowLeft'); return r.state.page === 1 && r.action === 'prev' })()],
     ['Home 首页', (() => { const r = press(base, 'Home'); return r.action === 'first' && r.state.page === 1 })()],
@@ -3201,6 +3276,14 @@ try {
     ['没绑定的键不动状态', (() => { const r = press(base, 'x'); return r.action === 'none' && r.state.page === 5 })()]
   ]
   for (const [label, passed] of keys) passed ? ok(label) : bad(label)
+  // 键位不光要能按，按钮提示与帮助里也得写出来（用户就是照提示找键的）
+  const navHints = [
+    ['帮助里列出 ↓ / ↑', src.includes("'→ / ↓ / 空格 / Enter / PageDown'") && src.includes("'← / ↑ / PageUp / Backspace'")],
+    ['帮助里 Shift 提示也带上下键', src.includes("'Shift + ← / → / ↑ / ↓'")],
+    ['翻页按钮 title 写上下键', src.includes("btnPrev.title = '上一页（← / ↑ / PageUp）'") && src.includes("footNext.title = '下一页（→ / ↓ / 空格 / Enter）'")],
+    ['编辑器（contenteditable）里的方向键不抢', src.includes('event.target.isContentEditable')],
+  ]
+  for (const [label, passed] of navHints) passed ? ok(label) : bad(label)
 
   const notes = [
     ['旁挂讲稿与 PDF 同目录同基名', bundle.__notesRelFor('main.pdf') === 'main.notes.md'],
@@ -3275,6 +3358,73 @@ try {
   ]
   for (const [label, passed] of dpiChecks) passed ? ok(label) : bad(label)
 
+  // 讲稿就地编辑（双击讲稿框）：只换这一页那一段，其余分节/通用段/抬头一个字节都不动。
+  // 写回是纯函数，自测直接验字符串；DOM 接线另用源码断言兜（client-smoke 没有真实 DOM）。
+  const notesSrc = '# 论文章节标题\n\n通用提示\n\n## 1\n\n第一页讲稿\n\n## 2\n\n第二页讲稿\n\n## 3\n\n第三页讲稿'
+  const editedPage2 = bundle.__applyPresentNoteEdit(notesSrc, 2, '改过的第二页')
+  const reparsed = bundle.__parsePresentNotes(editedPage2.text)
+  const ruleSrc = '第一页\n\n---\n\n第二页\n\n---\n\n第三页'
+  const editedRule = bundle.__applyPresentNoteEdit(ruleSrc, 2, '第二页（改）')
+  const reparsedRule = bundle.__parsePresentNotes(editedRule.text)
+  const flatSrc = '# 文件抬头\n\n开场白一段'
+  const editedFlat = bundle.__applyPresentNoteEdit(flatSrc, 1, '新的开场白')
+  const commentSrc = '<!-- 给自己看的备忘 -->\n\n# 抬头\n\n## 1\n\n一\n\n## 2\n\n二'
+  const editedComment = bundle.__applyPresentNoteEdit(commentSrc, 2, '二（改）')
+  const onePageSrc = '## 1\n\n一'
+  const editedMissing = bundle.__applyPresentNoteEdit(onePageSrc, 3, '三')
+  const masked = bundle.__scanPresentNotes('<!--\n## 9\n---\n-->\n\n## 1\n\n一')
+  const skeletonEdit = bundle.__applyPresentNoteEdit(bundle.__presentNotesSkeleton(3, '答辩'), 2, '第二页写上了')
+  const skeletonParsed = bundle.__parsePresentNotes(skeletonEdit.text)
+  const editChecks = [
+    ['改第 2 页只换第 2 页（第 1/3 页原样）',
+      editedPage2.mode === 'page' && String(reparsed.pages['2'] || '') === '改过的第二页'
+        && String(reparsed.pages['1'] || '').includes('第一页讲稿')
+        && String(reparsed.pages['3'] || '').includes('第三页讲稿')],
+    ['通用段与 # 抬头不被冲掉',
+      reparsed.common.includes('通用提示') && editedPage2.text.includes('# 论文章节标题')],
+    ['规则分页（---）也能按页改',
+      editedRule.mode === 'page' && String(reparsedRule.pages['2'] || '') === '第二页（改）'
+        && String(reparsedRule.pages['1'] || '').includes('第一页')
+        && String(reparsedRule.pages['3'] || '').includes('第三页')],
+    ['不分页的讲稿：改正文、留抬头',
+      editedFlat.mode === 'whole' && editedFlat.text.includes('# 文件抬头')
+        && editedFlat.text.includes('新的开场白') && !editedFlat.text.includes('开场白一段')
+        && bundle.__parsePresentNotes(editedFlat.text).common === '新的开场白'],
+    ['HTML 注释在保存后仍然保留', editedComment.text.includes('<!-- 给自己看的备忘 -->')],
+    ['还没有这一页就补一节 ## N',
+      editedMissing.mode === 'added' && String(bundle.__parsePresentNotes(editedMissing.text).pages['3'] || '') === '三'
+        && String(bundle.__parsePresentNotes(editedMissing.text).pages['1'] || '') === '一'],
+    ['注释里的 ## / --- 不算分页标记', masked.pages.length === 1 && masked.pages[0].page === 1],
+    ['骨架里改第 2 页，其它页还是空的',
+      String(skeletonParsed.pages['2'] || '') === '第二页写上了'
+        && String(skeletonParsed.pages['1'] || '').trim() === ''],
+    ['写回后再取这一页 = 刚写的内容（往返一致）',
+      bundle.__presentNotesSectionFor(editedPage2.text, 2).text === '改过的第二页'],
+    ['取不存在的页 = missing（编辑框从空开始）',
+      bundle.__presentNotesSectionFor(onePageSrc, 9).mode === 'missing'],
+    ['自动保存是停手 1 秒', bundle.__PRESENT_NOTES_AUTOSAVE_MS === 1000],
+    // DOM 接线：双击进编辑、失焦/停手存、Ctrl+Enter 立即存、Esc 取消、
+    // 编辑框里的按键不被放映键抢走、写回带 baseMtime（冲突不覆盖）。
+    ['双击讲稿框进入编辑', /notes\.addEventListener\('dblclick', function \(\) \{[\s\S]{0,120}?presentNotesBeginEdit\(presentRuntime\)/.test(src)],
+    ['停手 1 秒自动保存（常量真的用上了）', /PRESENT_NOTES_AUTOSAVE_MS\)/.test(src)],
+    ['失焦就保存', /area\.addEventListener\('blur', function \(\) \{[\s\S]{0,160}?presentNotesCommit\(rt, false\)/.test(src)],
+    ['Ctrl+Enter 立即保存', /event\.key === 'Enter' && \(event\.ctrlKey \|\| event\.metaKey\)[\s\S]{0,160}?presentNotesCommit\(rt, true\)/.test(src)],
+    ['Esc 取消（不发保存）', /event\.key === 'Escape'[\s\S]{0,160}?presentNotesCancel\(rt\)/.test(src)],
+    ['编辑中翻页先保存再画新页', /if \(rt\.noteEdit\) presentNotesLeave\(rt\)/.test(src)],
+    ['编辑框里 Esc / Ctrl+Enter 不被放映键抢', /classList\.contains\('ml-present-notes-edit'\)\) return/.test(src)],
+    ['写回带 baseMtime（磁盘被改过不覆盖）', /payload\.baseMtime = rt\.notesMtime/.test(src) && /payload\.force = true/.test(src)],
+    ['冲突提示「再按 Ctrl+Enter 覆盖」', /再按 Ctrl\+Enter = 覆盖磁盘版本/.test(src)],
+    ['编辑框样式按主题 token', /\.ml-present-notes-edit\{[^}]*background:transparent/.test(src) && /\.ml-present-notes-editing\{[^}]*display:flex/.test(src)],
+    ['编辑时同一页不重画讲稿（不顶掉 textarea）', /rt\.noteEdit\.page === rt\.key\.page/.test(src)],
+    // 自动保存只落盘、不关编辑框（用户 2026-12-14：打完一个字停一下，框自己退出并保存了）
+    ['自动保存传 keepOpen（存完继续写）', /presentNotesSave\(rt, edit, false, true\)/.test(src)],
+    ['keepOpen 分支只刷状态行、不退出编辑', /if \(keepOpen && rt\.noteEdit === edit\)[\s\S]{0,520}?presentNotesPaintEditorBar\(rt\)[\s\S]{0,220}?return/.test(src)],
+    ['保存回包按快照判断这期间有没有接着打字', /var snapshot = edit\.text/.test(src) && /edit\.text === snapshot/.test(src)],
+    ['写盘期间又打字会补排一次保存（不丢字）', /if \(edit\.saving\) \{ presentNotesArmAutosave\(rt, edit\); return \}/.test(src) && /if \(edit\.dirty\) presentNotesArmAutosave\(rt, edit\)/.test(src)],
+    ['自动保存后状态行给出「已自动保存 HH:MM」', /已自动保存 ' \+ hhmm/.test(src)]
+  ]
+  for (const [label, passed] of editChecks) passed ? ok(label) : bad(label)
+
   // 顶栏「投屏」按钮：只有编译出 PDF 才可点，放映中换文案
   const store = bundle.__store
   const render = () => ReactDOMServer.renderToStaticMarkup(React.createElement(slot.component, {}))
@@ -3341,11 +3491,29 @@ try {
     // 再按 96dpi 另取一轮等于白打一遍请求。
     ['总览缩略图复用预热好的那档 DPI（不再另打一轮 96dpi）',
       !/pdfPageUrl\(i \+ 1, 96/.test(src)],
+    // 总览里缩略图只占 150px 宽，靠画面认页不可靠 —— 每张图下面固定写「第 N 页」。
+    ['总览缩略图下方显示页码（第 N 页）',
+      /presentNode\('div', 'ml-present-thumb-cap', '第 ' \+ page \+ ' 页'\)/.test(src)],
+    ['页码接在缩略图后面（图仍是 firstChild，懒取图逻辑不受影响）',
+      /thumb\.appendChild\(thumbImg\)[\s\S]{0,200}?ml-present-thumb-cap/.test(src) &&
+        /var thumbImg = thumbs\[i\]\.firstChild/.test(src)],
+    ['页码样式：居中 + 与图之间的分隔线 + 数字等宽',
+      src.includes('.ml-present-thumb-cap{display:block;text-align:center') &&
+        /ml-present-thumb-cap\{[\s\S]{0,400}?font-variant-numeric:tabular-nums/.test(src)],
     // 外部浏览器的窗口拿不到引用，moveTo 之类的搬屏操作对它无效 —— 按钮改成
     // 「再开一次观众窗」，怎么摆到副屏交给用户自己拖 + F11。
     ['顶栏「观众窗」按钮能再开一次',
       /var btnAudience = presentNode\('button', 'ml-present-btn', '观众窗'\)/.test(src) &&
         /btnAudience\.addEventListener\('click'[\s\S]{0,120}?openPresentAudience\(rt\)/.test(src)],
+    // 用户 2026-12-13 要求：退出投屏再点投屏，只要那个 Edge 观众窗没关，就接着在
+    // 同一个窗口放映，别再弹一个。窗口引用拿不到（shell.openExternal），只能问宿主
+    // 「观众页最近还在取状态吗」—— 观众页的轮询是永不停的，关掉就没人报到了。
+    ['点投屏先问观众窗还在不在（宿主 /presence）',
+      /presentAudienceAlive\(\)/.test(src) && /PRESENT_API \+ '\/presence'/.test(src)],
+    ['观众窗还开着就复用它，关掉了才新开',
+      /presentAudienceAlive\(\)\.then\(function \(alive\) \{[\s\S]{0,220}?if \(alive\) return[\s\S]{0,120}?openPresentAudience\(rt\)/.test(src)],
+    ['问不到答案按「不在」处理，且不会把开窗拖死（600ms 竞速）',
+      /Promise\.race\(\[ask, timeout\]\)/.test(src) && /resolve\(false\) \}, 600\)/.test(src)],
     // 观众页那边点一下画面就进全屏（方案 C）：主窗这边的文案不能还只说 F11，
     // 否则用户会站在投影前找键盘。
     ['「观众窗」按钮与提示都说清点一下画面即全屏',
@@ -3410,6 +3578,35 @@ try {
       })()],
     ['面板藏起来时沿用上一次矩形（不跳回整窗）',
       /if \(rect\) rt\.frame = rect[\s\S]{0,80}?else if \(rt\.frame\) rect = rt\.frame/.test(src)],
+    // 切到别的会话时 DSH 只是把右栏子树 hidden（不卸载），模块级 presentRuntime 没有任何
+    // 一方收摊 → 讲稿层会原地留在右栏盖住新会话的面板（用户实测报过）。现在每个同步 tick
+    // 先看一眼挂靠的面板还在不在屏幕上，不在就把整层 display:none。
+    ['量得到的面板算在屏幕上',
+      bundle.__presentScopeOnScreen({ isConnected: true, hidden: false, offsetParent: {}, getBoundingClientRect: () => ({ width: 480, height: 800 }) }) === true],
+    ['hidden 的会话副本不算（DSH 就是这么藏旧会话的）',
+      bundle.__presentScopeOnScreen({ isConnected: true, hidden: true, offsetParent: {}, getBoundingClientRect: () => ({ width: 480, height: 800 }) }) === false],
+    ['祖先带 hidden / aria-hidden 也不算（DSH 用这两种标记藏非当前会话）',
+      bundle.__presentScopeOnScreen({ isConnected: true, hidden: false, closest: () => ({}), offsetParent: {}, getBoundingClientRect: () => ({ width: 480, height: 800 }) }) === false],
+    ['祖先没有隐藏标记时继续按尺寸判断',
+      bundle.__presentScopeOnScreen({ isConnected: true, hidden: false, closest: () => null, offsetParent: {}, getBoundingClientRect: () => ({ width: 480, height: 800 }) }) === true],
+    ['还没挂进 DOM 的节点不算',
+      bundle.__presentScopeOnScreen({ isConnected: false, hidden: false, offsetParent: {}, getBoundingClientRect: () => ({ width: 480, height: 800 }) }) === false],
+    ['display:none 的祖先（offsetParent 为 null）不算',
+      bundle.__presentScopeOnScreen({ isConnected: true, hidden: false, offsetParent: null, getBoundingClientRect: () => ({ width: 480, height: 800 }) }) === false],
+    ['量不到尺寸的节点不算',
+      bundle.__presentScopeOnScreen({ isConnected: true, hidden: false, offsetParent: {}, getBoundingClientRect: () => ({ width: 0, height: 0 }) }) === false],
+    ['没有节点时判定为不可见（不抛）',
+      bundle.__presentScopeOnScreen(null) === false && bundle.__presentScopeOnScreen(undefined) === false],
+    ['没进放映时调可见性同步是空操作（不抛）',
+      (() => { bundle.__presentSyncVisibility(); return bundle.__presentRuntime() === null })()],
+    ['讲稿层藏起来后不再抢主窗按键（去别的会话打字不该翻页）',
+      src.includes('if (presentRuntime.hidden) return')],
+    ['同步 tick 里先同步可见性再取键',
+      /presentSyncVisibility\(\)[\s\S]{0,120}?fetch\(PRESENT_API \+ '\/key'/.test(src)],
+    ['面板不可见时把整层藏起来，回来再露出来并重量矩形',
+      /rt\.nodes\.root\.style\.display = shown \? '' : 'none'/.test(src) &&
+        /if \(shown\) presentSyncFrame\(\)/.test(src) &&
+        /hidden: false/.test(src)],
     // 面板顶边如果落在原生标题栏那条 -webkit-app-region:drag 带里，顶栏按钮会被吞点击
     // （用户实测报过），所以 top 不许高过 presentTitlebarOffset()。
     ['顶边不落进原生拖拽带（top 有下限）',
@@ -3432,7 +3629,7 @@ try {
     ['导出接线齐（自测可驱动）', typeof bundle.__openPresent === 'function' && typeof bundle.__stopPresent === 'function' && typeof bundle.__presentAdoptState === 'function'],
     ['中转相关的导出也在（观众窗与状态发布可被测试驱动）',
       typeof bundle.__openPresentAudience === 'function' && typeof bundle.__publishPresentState === 'function' &&
-        bundle.__presentSyncMs > 0],
+        typeof bundle.__presentAudienceAlive === 'function' && bundle.__presentSyncMs > 0],
     // 版面照 PowerPoint 演讲者视图：左边一整块是当前页（图 + 底部翻页条），
     // 右边一列三段（上「下一张幻灯片」、中讲稿、下计时），讲稿不再是整宽底部横条。
     // 左右两列的底边要齐平：靠同一个 CSS 变量 --ml-present-bottom-h 给两边最后一行定高，
@@ -4628,7 +4825,7 @@ try {
 
   // 源码接线
   src.includes("var PDF_VIEW_KEY = 'moling_latex.pdfview.v1'") ? ok('接线：PDF 记忆有自己的存储键') : bad('缺存储键')
-  src.includes('return reopenPdfForRoot(root).catch') ? ok('接线：enterRoot 里调了它') : bad('enterRoot 没接')
+  ;/restoreOpenPdfTabs\(root\)\.catch/.test(src) ? ok('接线：enterRoot 里接的是整批 PDF 恢复') : bad('enterRoot 没接')
   ;/pdfViewPage: clamp\([\s\S]{0,160}?recallPdfView\(root, rel\)/.test(src)
     ? ok('接线：刷新 PDF 时回到上次那一页（并夹到页数内）') : bad('刷新时没恢复页码')
   ;/try \{ rememberPdfView\(state\.pdfRoot, state\.pdfRel, store\.pdfViewPage\) \}/.test(src)
@@ -4636,6 +4833,170 @@ try {
   ;/scrolledForRef\.current === key/.test(src) ? ok('接线：同一份 PDF 只自动落页一次（不跟用户抢滚动）') : bad('缺落页防重入')
 } catch (error) {
   bad('PDF 阅读位置记忆测试抛错', String(error.message))
+}
+
+/* ------------------------------------------------------------------ *
+ * 42.5. PDF 区文件记忆（用户 2026-12-10）：按项目记住上次开着的 PDF 标签，重进项目恢复
+ *       与「单份 PDF 阅读位置」（PDF_VIEW_KEY）互补：那里记每份看到第几页，
+ *       这里记「开着哪几个 PDF 标签 + 哪个是当前标签」。
+ * ------------------------------------------------------------------ */
+console.log('\n42.5) PDF 区文件记忆：记住整批 PDF 标签，重进项目恢复')
+try {
+  const b = bundle
+  const store = b.__store
+  const src = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const mem = new Map()
+  const prevLS = globalThis.window.localStorage
+  globalThis.window.localStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => { mem.set(k, String(v)) },
+    removeItem: (k) => { mem.delete(k) }
+  }
+
+  // 1) 导出齐全 + 独立存储键 + 根目录归一
+  const names = ['__pdfOpenTabsRootKey', '__readPdfOpenTabsStore', '__writePdfOpenTabsStore',
+    '__rememberOpenPdfTabs', '__recallOpenPdfTabs', '__recallActivePdfTab', '__openPdfTabRels',
+    '__restoreOpenPdfTabs']
+  const missing = names.filter((n) => typeof b[n] !== 'function')
+  missing.length === 0 ? ok('PDF 文件记忆：导出齐全') : bad('PDF 文件记忆导出缺', missing.join('/'))
+  b.__PDF_OPEN_TABS_KEY === 'moling_latex.pdfopentabs.v1'
+    ? ok('PDF 文件记忆：用自己的存储键（不跟 tex 文件记忆 / 单份 PDF 记忆挤在一起）')
+    : bad('存储键不对', String(b.__PDF_OPEN_TABS_KEY))
+  typeof b.__restoringPdfTabs === 'function' ? ok('PDF 文件记忆：恢复闸门可测') : bad('缺恢复闸门导出')
+
+  b.__pdfOpenTabsRootKey('E:/proj/x') === b.__pdfOpenTabsRootKey('E:\\proj\\x\\') &&
+    b.__pdfOpenTabsRootKey('E:/PROJ/X') === b.__pdfOpenTabsRootKey('e:/proj/x')
+    ? ok('PDF 文件记忆：根目录写法不同也认作同一个项目') : bad('根目录归一不对')
+
+  // 2) 存 / 取：整批清单 + 当前标签
+  // 本段在 43/44/45 之前，会真驱动 enterRoot 改 store，所以开头全量快照、结尾全量还原，
+  // 否则后面的「文档内替换 / Git 面板」等渲染断言会看到被本段改过的 view/tabs/files 而红。
+  const saved = Object.assign({}, store)
+  const savedKeys = Object.keys(store)
+  Object.assign(store, {
+    root: 'E:/proj/pdfmem',
+    pdfTabs: [
+      { id: 'p-a', rel: 'a.pdf' }, { id: 'p-b', rel: 'b.pdf' }, { id: 'p-c', rel: 'c.pdf' }
+    ],
+    activePdfId: 'p-b'
+  })
+  b.__rememberOpenPdfTabs()
+  b.__recallOpenPdfTabs('E:/proj/pdfmem').join(',') === 'a.pdf,b.pdf,c.pdf'
+    ? ok('PDF 文件记忆：记下这批 PDF（顺序＝标签条顺序）') : bad('清单往返不对', b.__recallOpenPdfTabs('E:/proj/pdfmem').join(','))
+  b.__recallActivePdfTab('E:/proj/pdfmem') === 'b.pdf'
+    ? ok('PDF 文件记忆：当前停在哪个 PDF 标签也记住') : bad('当前标签没记住', b.__recallActivePdfTab('E:/proj/pdfmem'))
+  b.__openPdfTabRels().join(',') === 'a.pdf,b.pdf,c.pdf'
+    ? ok('PDF 文件记忆：openPdfTabRels 只取 rel（去重）') : bad('openPdfTabRels 不对', b.__openPdfTabRels().join(','))
+  b.__recallOpenPdfTabs('E:/never-seen').length === 0
+    ? ok('PDF 文件记忆：没进过的项目给空清单（不瞎恢复）') : bad('陌生项目给了清单')
+
+  // 3) 一个 PDF 标签都没有 → 记录删掉，下次别凭空恢复
+  Object.assign(store, { pdfTabs: [], activePdfId: null })
+  b.__rememberOpenPdfTabs()
+  b.__recallOpenPdfTabs('E:/proj/pdfmem').length === 0 &&
+    !Object.prototype.hasOwnProperty.call(JSON.parse(mem.get(b.__PDF_OPEN_TABS_KEY) || '{}'), 'e:/proj/pdfmem')
+    ? ok('PDF 文件记忆：把 PDF 标签都关了就把记录删掉') : bad('空标签还留着旧记录')
+
+  // 4) 坏 json 不炸
+  mem.set('moling_latex.pdfopentabs.v1', '{not json')
+  b.__recallOpenPdfTabs('E:/proj/pdfmem').length === 0 && b.__recallActivePdfTab('E:/proj/pdfmem') === ''
+    ? ok('PDF 文件记忆：坏 json 不炸，返回空清单') : bad('坏 json 兜底失败')
+  mem.clear()
+
+  // 5) 上限：单项目 24 个标签 / 最多记 60 个项目
+  const many = []
+  for (let i = 0; i < 30; i++) many.push('c' + i + '.pdf')
+  b.__rememberOpenPdfTabs('E:/proj/pdfcap', { rels: many })
+  b.__recallOpenPdfTabs('E:/proj/pdfcap').length === 24
+    ? ok('PDF 文件记忆：单个项目最多记 24 个标签') : bad('单项目上限不对', String(b.__recallOpenPdfTabs('E:/proj/pdfcap').length))
+  for (let i = 0; i < 70; i++) b.__rememberOpenPdfTabs('E:/proj/pp' + i, { rels: ['x.pdf'] })
+  const keptProjects = Object.keys(JSON.parse(mem.get(b.__PDF_OPEN_TABS_KEY) || '{}')).length
+  keptProjects <= 60
+    ? ok('PDF 文件记忆：最多记 60 个项目（再多的挤掉旧的）', String(keptProjects)) : bad('项目数上限没生效', String(keptProjects))
+
+  // 6) 真驱动 enterRoot：重进项目把这批 PDF 按原顺序全开回来 + 当前标签摆回
+  const realFetch = globalThis.fetch
+  const served = [
+    { rel: 'main.tex', name: 'main.tex', size: 120, mtime: 1, editable: true },
+    { rel: 'a.pdf', name: 'a.pdf', size: 30, mtime: 1, editable: true },
+    { rel: 'b.pdf', name: 'b.pdf', size: 30, mtime: 1, editable: true },
+    { rel: 'c.pdf', name: 'c.pdf', size: 30, mtime: 1, editable: true }
+  ]
+  globalThis.fetch = async (url, opts) => {
+    const endpoint = String(url).split('/').pop()
+    const body = opts && opts.body ? JSON.parse(opts.body) : {}
+    const reply = (value) => ({ ok: true, status: 200, json: async () => ({ ok: true, value }) })
+    if (endpoint === 'workspaces') {
+      return reply({ workspaces: [{ path: body.root || '', title: 'w', kind: 'workspace' }], openedRoots: [], allowedRoots: [], defaultRoot: null })
+    }
+    if (endpoint === 'tree') {
+      return reply({ root: body.root, count: served.length, total: served.length, skipped: 0, truncated: false, files: served, tree: { name: 'w', rel: '', type: 'dir', children: [] } })
+    }
+    if (endpoint === 'read-file') {
+      return reply({ path: 'x', rel: body.path, name: body.path, text: '% ' + body.path + '\n', size: 10, mtime: 1 })
+    }
+    if (endpoint === 'pdf') {
+      return reply({ raster: true, bytes: 128, pages: 3, mtime: 2, pageSize: { width: 595, height: 841 } })
+    }
+    return reply({})
+  }
+  const resetStore = () => Object.assign(store, {
+    root: '', view: 'welcome', tabs: [], activeId: null, tree: null, files: [],
+    pdfTabs: [], activePdfId: null, pdfRel: '', pdfFor: '', pdfRev: '', pdfPages: 0,
+    pdfUrl: '', pdfPageSize: null, pdfPageSizes: null, pdfViewPage: 1, pdfFocusPage: 0,
+    notice: '', syncOk: null, syncError: ''
+  })
+  resetStore()
+
+  b.__rememberOpenPdfTabs('E:/proj/pdfreopen', { rels: ['c.pdf', 'a.pdf', 'b.pdf'], activeRel: 'a.pdf' })
+  await b.__enterRoot('E:/proj/pdfreopen')
+  const restoredPdfRels = store.pdfTabs.map((tab) => tab.rel).join(',')
+  restoredPdfRels === 'c.pdf,a.pdf,b.pdf'
+    ? ok('PDF 文件记忆：重进项目把上次那批 PDF 按原顺序全开回来') : bad('恢复的 PDF 标签不对', restoredPdfRels)
+  const activePdfTab = store.pdfTabs.find((tab) => tab.id === store.activePdfId)
+  activePdfTab && activePdfTab.rel === 'a.pdf'
+    ? ok('PDF 文件记忆：当前 PDF 标签摆回上次那个（不是最后一个）') : bad('当前 PDF 标签没恢复', activePdfTab ? activePdfTab.rel : 'none')
+
+  // 7) 记录里有 PDF 已被删 → 只恢复还在的，当前标签被删则落到第一个
+  b.__rememberOpenPdfTabs('E:/proj/pdfshrink', { rels: ['gone.pdf', 'a.pdf'], activeRel: 'gone.pdf' })
+  resetStore()
+  await b.__enterRoot('E:/proj/pdfshrink')
+  store.pdfTabs.length === 1 && store.pdfTabs[0].rel === 'a.pdf'
+    ? ok('PDF 文件记忆：记录里有文件已被删 → 只恢复还在的') : bad('缩水清单恢复不对', store.pdfTabs.map((t) => t.rel).join(','))
+  const activeShrink = store.pdfTabs.find((tab) => tab.id === store.activePdfId)
+  activeShrink && activeShrink.rel === 'a.pdf'
+    ? ok('PDF 文件记忆：上次当前标签被删了 → 落到第一个') : bad('active 没回落到第一个', activeShrink ? activeShrink.rel : 'none')
+
+  // 8) autoOpen:false（打开某个具体文件 / 新建文档）不恢复
+  b.__rememberOpenPdfTabs('E:/proj/pdfquiet', { rels: ['a.pdf', 'b.pdf'], activeRel: 'a.pdf' })
+  resetStore()
+  await b.__enterRoot('E:/proj/pdfquiet', { autoOpen: false })
+  store.pdfTabs.length === 0
+    ? ok('PDF 文件记忆：带 autoOpen:false 的进入不恢复') : bad('不该恢复却恢复了', store.pdfTabs.map((t) => t.rel).join(','))
+
+  globalThis.fetch = realFetch
+  resetStore()
+
+  // 9) 源码接线：记忆的写入点不能漏
+  ;/var PDF_OPEN_TABS_KEY = 'moling_latex\.pdfopentabs\.v1'/.test(src)
+    ? ok('PDF 文件记忆接线：有自己的存储键') : bad('缺存储键')
+  const cpfAt = src.indexOf('function closeProjectFiles()')
+  cpfAt >= 0 && src.slice(cpfAt, cpfAt + 700).indexOf('rememberOpenPdfTabs()') >= 0
+    ? ok('PDF 文件记忆接线：换项目前先把旧项目那批 PDF 记下来') : bad('closeProjectFiles 没记 PDF')
+  src.indexOf('function closePdfTab(id)') >= 0 &&
+    src.slice(src.indexOf('function closePdfTab(id)'), src.indexOf('function closePdfTab(id)') + 700).indexOf('rememberOpenPdfTabs()') >= 0
+    ? ok('PDF 文件记忆接线：关 PDF 标签后立刻改记录') : bad('closePdfTab 没记')
+  ;/function openPdfTab\(root, rel\)[\s\S]{0,500}?rememberOpenPdfTabs\(\)/.test(src)
+    ? ok('PDF 文件记忆接线：开 PDF 标签后记一次') : bad('openPdfTab 没记')
+  src.indexOf('if (restoringPdfTabs) return') >= 0 && src.indexOf('restoringPdfTabs = true') >= 0
+    ? ok('PDF 文件记忆接线：恢复途中不把「还没开完的清单」写回去（防截断）') : bad('缺恢复期防写回')
+
+  // 全量还原：先清掉本段新加的键，再贴回开头快照（resetStore/enterRoot 会往 store 里塞新字段）
+  Object.keys(store).forEach(function (k) { if (savedKeys.indexOf(k) < 0) delete store[k] })
+  Object.assign(store, saved)
+  globalThis.window.localStorage = prevLS
+} catch (error) {
+  bad('PDF 文件记忆测试抛错', String(error.message))
 }
 
 /* ------------------------------------------------------------------ *
@@ -5693,6 +6054,208 @@ try {
     ? ok('目录折叠：渲染走 flattenPdfOutline（界面只管画）') : bad('渲染没走摊平函数')
 } catch (error) {
   bad('PDF 目录默认折叠测试抛错', String(error.message))
+}
+
+console.log('\n48) PDF 选项卡定宽 + 编译按文件更新对应 PDF 标签（用户 2026-12-22）')
+try {
+  const b = bundle
+  const store = b.__store
+  const src = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+
+  // 1) 源码：PDF 标签名复用 tex 的 S.tabName（width:55px / ellipsis / nowrap）
+  src.includes("h('span', { style: S.tabName, className: 'ml-pdf-tab-name' },")
+    ? ok('PDF 选项卡：文件名套用 tex 的 S.tabName（同一个 55px 定宽样式）')
+    : bad('PDF 选项卡名没套 S.tabName')
+  ;/className: 'ml-pdf-tabs'[\s\S]{0,900}?className: 'ml-pdf-tab-name'/.test(src)
+    ? ok('PDF 选项卡：定宽 span 在 PDF 标签条里渲染') : bad('PDF 标签条里没接定宽 span')
+  src.includes("style: S.tabName, className: 'ml-tab-name'")
+    ? ok('PDF 选项卡：tex 的 tabName 原样在（共用同一样式源）') : bad('tex tabName 被改动了')
+
+  // 2) 编译成功后按 rel 找回对应的 PDF 标签：先存旧镜像，再切/写 owner
+  const rfAt = src.indexOf('function refreshPdf(root, rel, rev, force)')
+  const rfSeg = rfAt >= 0 ? src.slice(rfAt, rfAt + 6000) : ''
+  rfSeg.indexOf('if (owner && owner.id !== state.activePdfId)') >= 0 &&
+    rfSeg.indexOf('if (owner && owner.id !== state.activePdfId)') < rfSeg.indexOf('stampFile(rel, data.mtime)')
+    ? ok('编译回刷：在把镜像改成新 PDF 之前先处理「owner 不是当前标签」')
+    : bad('编译回刷：owner 判断位置不对')
+  ;/if \(owner && owner\.id !== state\.activePdfId\) \{\s*savePdfTab\(\)\s*patch\(\{ activePdfId: owner\.id \}\)\s*rememberOpenPdfTabs\(\)\s*\}/.test(rfSeg)
+    ? ok('编译回刷：先把当前标签现场存回，再把活动标签切到目标 owner') : bad('编译回刷：缺换标签三步')
+  ;(rfSeg.match(/var owner = findPdfTabByRel\(root, rel\)/g) || []).length === 1
+    ? ok('编译回刷：owner 只算一次（不重复声明遮住新分支）') : bad('owner 声明数量不对')
+
+  // 3) 数据准备 + SSR：PDF 标签名在真实渲染里是 55px 定宽 + 省略号
+  const savedStore = Object.assign({}, store)
+  const savedStoreKeys = Object.keys(store)
+  const prevLS = globalThis.window.localStorage
+  const mem = new Map()
+  globalThis.window.localStorage = {
+    getItem: (key) => (mem.has(key) ? mem.get(key) : null),
+    setItem: (key, value) => { mem.set(key, String(value)) },
+    removeItem: (key) => { mem.delete(key) }
+  }
+
+  const ROOT = 'E:/proj/pdfretarget'
+  const nameA = 'pdfretarget-a.tex'
+  const nameB = 'pdfretarget-b.tex'
+  const pdfAName = 'pdfretarget-a.pdf'
+  const pdfBName = 'pdfretarget-b.pdf'
+  const textA = '\\documentclass{article}\n\\begin{document}\nA\n\\end{document}\n'
+  const textB = '\\documentclass{article}\n\\begin{document}\nB\n\\end{document}\n'
+  const pdfAOld = { id: 'pdfrt-a', root: ROOT, rel: pdfAName, rev: '1000', pages: 2, raster: true, url: '', pageSize: { width: 100, height: 200 }, pageSizes: null, pageRatios: null, viewPage: 1, focusPage: 0, for: ROOT + '|' + pdfAName + '|1000' }
+  const pdfB = { id: 'pdfrt-b', root: ROOT, rel: pdfBName, rev: 'b-rev', pages: 5, raster: true, url: '', pageSize: { width: 111, height: 222 }, pageSizes: null, pageRatios: null, viewPage: 3, focusPage: 0, for: ROOT + '|' + pdfBName + '|b-rev' }
+  const pdfBJson = JSON.stringify(pdfB)
+
+  function useBAsMirror() {
+    store.pdfRoot = ROOT
+    store.pdfRel = pdfBName
+    store.pdfRev = pdfB.rev
+    store.pdfPages = pdfB.pages
+    store.pdfRaster = true
+    store.pdfUrl = ''
+    store.pdfPageSize = pdfB.pageSize
+    store.pdfPageSizes = null
+    store.pdfPageRatios = null
+    store.pdfViewPage = pdfB.viewPage
+    store.pdfFocusPage = 0
+    store.pdfFor = pdfB.for
+    store.pdfJumpOpen = false
+    store.pdfJumpText = ''
+  }
+
+  Object.assign(store, {
+    view: 'workbench', root: ROOT, activeId: 'pdfrt-ta', pane: 'pdf',
+    tabs: [
+      { id: 'pdfrt-ta', root: ROOT, rel: nameA, name: nameA, text: textA, dirty: false },
+      { id: 'pdfrt-tb', root: ROOT, rel: nameB, name: nameB, text: textB, dirty: false }
+    ],
+    files: [{ rel: nameA, size: 10, mtime: 1 }, { rel: nameB, size: 10, mtime: 1 }],
+    pdfTabs: [pdfAOld, pdfB], activePdfId: 'pdfrt-a',
+    autoCompile: false, pdfNative: false, compileProgress: null, log: null,
+    error: '', notice: '', busy: '', noticeOk: true
+  })
+  useBAsMirror()
+  store.activePdfId = 'pdfrt-a'
+  store.pdfTabs[0] = Object.assign({}, pdfAOld)
+  store.pdfTabs[1] = Object.assign({}, pdfB)
+  b.__setBaseText(nameA, textA)
+  b.__setBaseText(nameB, textB)
+
+  const html = ReactDOMServer.renderToStaticMarkup(React.createElement(slot.component, {}))
+  const pdfNameTags = html.match(/<span[^>]*class="ml-pdf-tab-name"[^>]*>/g) || []
+  pdfNameTags.length === 2 && pdfNameTags.every((tag) => /style="[^"]*width:55px/.test(tag) && tag.includes('text-overflow:ellipsis'))
+    ? ok('PDF 选项卡：SSR 每个 PDF 标签名都是 55px 定宽 + 省略号')
+    : bad('PDF 选项卡 SSR 没套 55px 定宽', String(pdfNameTags.length) + ' / ' + pdfNameTags.join(' | ').slice(0, 300))
+
+  // 4) 真驱动 compileActive：编译 a.tex 时 PDF 区停在 b.pdf
+  //    期望：b 标签原封不动，已有的 a 标签被刷新，活动标签切到 a（不再出现两个 a）
+  const realFetch = globalThis.fetch
+  let compileCalls = 0
+  let pdfCalls = []
+  let compileMtime = 2000
+  globalThis.fetch = async function (url, opts) {
+    const endpoint = String(url).split('/').pop()
+    const body = opts && opts.body ? JSON.parse(opts.body) : {}
+    const reply = (value) => ({ ok: true, status: 200, json: async () => ({ ok: true, value }) })
+    if (endpoint === 'compile') {
+      compileCalls++
+      return reply({ success: true, pdfRel: pdfAName, pdfMtime: compileMtime, durationMs: 100, passes: 1, engine: 'xelatex', warnings: [], errors: [], recovered: [], pdfRetries: 0 })
+    }
+    if (endpoint === 'pdf') {
+      pdfCalls.push(body.path)
+      return reply({ mtime: body.path === pdfAName ? compileMtime : 1000, pages: body.path === pdfAName ? 4 : 2, bytes: 100, raster: true, pageSize: { width: 500, height: 700 }, pageSizes: null })
+    }
+    if (endpoint === 'compile-status') return reply({ active: false })
+    return reply({})
+  }
+
+  // A：已存在 a 标签（旧的 rev 1000），当前活动是 b 标签
+  useBAsMirror()
+  store.pdfTabs = [Object.assign({}, pdfAOld), Object.assign({}, pdfB)]
+  store.activePdfId = 'pdfrt-b'
+  store.notice = ''
+  await b.__compileActive()
+  const afterA = store.pdfTabs.find((item) => item.id === 'pdfrt-a')
+  const afterB = store.pdfTabs.find((item) => item.id === 'pdfrt-b')
+  store.pdfTabs.length === 2 && store.pdfTabs.filter((item) => item.rel === pdfAName).length === 1 && store.pdfTabs.filter((item) => item.rel === pdfBName).length === 1
+    ? ok('编译回刷：PDF 标签数不变、没有变成两个 a.pdf') : bad('编译回刷：标签数/重复不对', store.pdfTabs.map((item) => item.rel).join(','))
+  afterA && afterA.rev === '2000' && afterA.pages === 4
+    ? ok('编译回刷：已有的 a.pdf 标签被刷新（rev 2000 / 4 页）') : bad('a 标签没刷新', afterA ? JSON.stringify(afterA) : 'none')
+  afterB && JSON.stringify(afterB) === pdfBJson
+    ? ok('编译回刷：正在显示的 b.pdf 标签完全没被改写') : bad('b 标签被污染', afterB ? JSON.stringify(afterB).slice(0, 300) : 'none')
+  store.activePdfId === 'pdfrt-a' && store.pdfRel === pdfAName && store.pdfRev === '2000'
+    ? ok('编译回刷：活动标签切到 a，镜像也是 a（页数 4）') : bad('活动标签没切到 a', String(store.activePdfId) + ' / ' + store.pdfRel)
+  String(store.notice).indexOf('编译成功') === 0 && String(store.notice).includes('PDF 刷新')
+    ? ok('编译回刷：编译成功提示照旧 + PDF 刷新耗时') : bad('编译成功提示不对', store.notice)
+  pdfCalls.length === 1 && pdfCalls[0] === pdfAName
+    ? ok('编译回刷：只取了一次 a.pdf 的元数据（没有重复请求）') : bad('pdf 请求次数不对', JSON.stringify(pdfCalls))
+
+  // B：PDF 区只有 b.pdf，没有 a.pdf → 自动新建 a.pdf 标签（b 仍不动）
+  useBAsMirror()
+  store.pdfTabs = [Object.assign({}, pdfB)]
+  store.activePdfId = 'pdfrt-b'
+  store.notice = ''
+  pdfCalls = []
+  await b.__compileActive()
+  const newA = store.pdfTabs.find((item) => item.rel === pdfAName)
+  const keepB = store.pdfTabs.find((item) => item.id === 'pdfrt-b')
+  store.pdfTabs.length === 2 && Boolean(newA) && newA.id !== 'pdfrt-b'
+    ? ok('编译回刷：没有 a.pdf 标签时自动新建一个') : bad('没有新建 a.pdf 标签', store.pdfTabs.map((item) => item.rel + ':' + item.id).join(','))
+  newA && newA.pages === 4 && newA.rev === '2000' && store.activePdfId === newA.id && store.pdfRel === pdfAName
+    ? ok('编译回刷：新建的 a.pdf 标签是活动标签，已装上 4 页新内容') : bad('新建标签内容不对', newA ? JSON.stringify(newA).slice(0, 300) : 'none')
+  keepB && JSON.stringify(keepB) === pdfBJson
+    ? ok('编译回刷：新建 a 标签时 b.pdf 原封不动') : bad('新建 a 时 b 被改了', keepB ? JSON.stringify(keepB).slice(0, 300) : 'none')
+
+  // C：a 已是活动标签时再编译（老路径）→ 仍然只刷新 a，b 不动
+  compileMtime = 3000
+  await b.__compileActive()
+  const againA = store.pdfTabs.find((item) => item.rel === pdfAName)
+  const againB = store.pdfTabs.find((item) => item.id === 'pdfrt-b')
+  store.pdfTabs.length === 2 && againA && againA.rev === '3000' && store.activePdfId === againA.id && JSON.stringify(againB) === pdfBJson
+    ? ok('编译回刷：a 已是活动标签时照旧刷新 a，b 不动') : bad('a 活动时编译回归了', againA ? JSON.stringify(againA).slice(0,200) : 'none')
+
+  globalThis.fetch = realFetch
+  Object.keys(store).forEach(function (k) { if (savedStoreKeys.indexOf(k) < 0) delete store[k] })
+  Object.assign(store, savedStore)
+  globalThis.window.localStorage = prevLS
+} catch (error) {
+  bad('PDF 选项卡定宽 / 编译回刷测试抛错', String(error && error.stack || error))
+}
+
+console.log('\n49) PDF 引用悬停：命中坐标 + 客户端接线')
+try {
+  const b = bundle
+  const src = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const hitAt = b.__pdfCitationHitAt
+  typeof hitAt === 'function' ? ok('引用命中纯函数已导出') : bad('缺 __pdfCitationHitAt')
+  const cits = [
+    { page: 1, nums: [1], x: 0.1, y: 0.2, w: 0.1, h: 0.04 },
+    { page: 1, nums: [2], x: 0.31, y: 0.2, w: 0.05, h: 0.04 }
+  ]
+  hitAt(cits, 1, 0.12, 0.21) === cits[0] ? ok('鼠标在 [1] 框内命中对应条目') : bad('框内没命中 [1]')
+  hitAt(cits, 1, 0.33, 0.21) === cits[1] ? ok('鼠标在下一个框命中对应条目') : bad('框内没命中 [2]')
+  hitAt(cits, 2, 0.12, 0.21) === null ? ok('页码不匹配不串页命中') : bad('串页命中了')
+  hitAt(cits, 1, 0.096, 0.21) === cits[0] ? ok('框边缘留少量鼠标容差') : bad('容差没生效')
+  hitAt(cits, 1, 0.305, 0.21) === cits[1] ? ok('两个框都沾边取最近的') : bad('最近框选择不对')
+  hitAt(cits, 1, 0.9, 0.9) === null && hitAt(null, 1, 0.1, 0.1) === null && hitAt(cits, 1, NaN, 0.2) === null
+    ? ok('框外/空数据/非法坐标安全返回 null') : bad('边界返回不对')
+
+  const paneAt = src.indexOf('function PdfPane(props)')
+  const firstReturn = paneAt >= 0 ? src.indexOf('if (!store.pdfRel) return', paneAt) : -1
+  const paneHead = paneAt >= 0 && firstReturn > paneAt ? src.slice(paneAt, firstReturn) : ''
+  paneHead.includes("React.useState({ key: '', data: null })") && paneHead.includes('React.useEffect(')
+    ? ok('引用索引的 hook 在 PdfPane 的早退之前（不会触犯 hook 规则）') : bad('引用 hook 放到早退后面了')
+  src.includes("api('pdf-citations', { root: store.pdfRoot, path: store.pdfRel })")
+    ? ok('PDF 载入后走 pdf-citations 端点取引用索引') : bad('没接 pdf-citations')
+  ;/onMouseMove: function \(index\) \{\s*return function \(event\) \{ onPageCitationMove\(index, event\) \}/.test(src)
+    ? ok('每页图片挂 onMouseMove：按当前页坐标做命中') : bad('每页没挂引用 onMouseMove')
+  src.includes("className: 'ml-pdf-cite-tip'") && src.includes("role: 'tooltip'") && src.includes("position: 'fixed'")
+    ? ok('浮卡：ml-pdf-cite-tip + tooltip + fixed 定位') : bad('浮卡标记不全')
+  ;/return h\(React\.Fragment, null,\s*h\('div', \{/.test(src) && src.includes('onScroll: dropCitationHover')
+    ? ok('浮卡是滚动区的兄弟（不被 contain:paint 裁掉），滚动即收起') : bad('浮卡没作为兄弟节点或滚动不收起')
+  src.includes('citeHideTimerRef.current = setTimeout(function () { hideCitationHover(id) }, 180)')
+    ? ok('离开图后有 180ms 过渡，指针可移进浮卡看多条文献') : bad('离开延迟没接上')
+} catch (error) {
+  bad('PDF 引用悬停测试抛错', String(error && error.stack || error))
 }
 
 console.log(failures === 0 ? '\n全部通过' : `\n失败 ${failures} 项`)

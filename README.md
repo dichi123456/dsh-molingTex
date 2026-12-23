@@ -17,7 +17,7 @@ github:dichi123456/dsh-molingTex
 ### 指定版本（Release 安装包）
 
 ```
-plugin_manager install_bundle  https://github.com/dichi123456/dsh-molingTex/releases/download/v2.0.5/dsh-plugin-moling-latex-2.0.5.tgz
+plugin_manager install_bundle  https://github.com/dichi123456/dsh-molingTex/releases/download/v2.0.6/dsh-plugin-moling-latex-2.0.6.tgz
 ```
 
 ### 本地目录

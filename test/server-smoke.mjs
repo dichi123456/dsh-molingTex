@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url'
 import { API_PREFIX, createPanelHandler, isCompletePng, resolveGitPath, trimPdfCache } from '../lib/server.js'
 import { detectTexLive, getEnginePath } from '../lib/latex.js'
 import { PRESENT_PREFIX, createPresentHandler } from '../lib/present.js'
+import { buildPdfCitationIndex, parseCitationNumbers, parseReferencesFromLayout } from '../lib/pdf-citations.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 
@@ -540,6 +541,94 @@ console.log('5) 编译 → PDF → 清理')
   clean.json && clean.json.ok && Array.isArray(clean.json.value.deleted) ? ok('clean', `${clean.json.value.deleted.length} 个`) : bad('clean', JSON.stringify(clean.json))
 }
 
+console.log('\n5b) PDF 引用悬停：引用编号解析 / 文献切段 / bbox 命中 / pdf-citations 端点')
+{
+  const range = parseCitationNumbers('24–25,31–35')
+  range && range.join(',') === '24,25,31,32,33,34,35'
+    ? ok('引用编号：范围与逗号列表展开') : bad('引用编号范围解析不对', JSON.stringify(range))
+  const fullwidth = parseCitationNumbers('１，３；５')
+  fullwidth && fullwidth.join(',') === '1,3,5'
+    ? ok('引用编号：全角数字和标点可解析') : bad('全角引用编号解析不对', JSON.stringify(fullwidth))
+  parseCitationNumbers('0,1') === null && parseCitationNumbers('1,n') === null && parseCitationNumbers('5-3') === null
+    ? ok('引用编号：数学/非法内容不当作引用') : bad('非法引用编号没被拒绝')
+
+  const layout = ['Title\nHEADER\nbody', 'HEADER\n参考文献\n[1] Smith J. First title.\n    Journal A, 2020.\n42',
+    'HEADER\n[2] Doe A. Second title.\n    Journal B, 2021.', 'HEADER\n附录\n[1] Appendix ref should not leak'].join('\f')
+  const parsed = parseReferencesFromLayout(layout)
+  parsed.startPage === 1 && parsed.entries.length === 2 &&
+    parsed.entries[0].text === 'Smith J. First title. Journal A, 2020.' &&
+    parsed.entries[1].text === 'Doe A. Second title. Journal B, 2021.'
+    ? ok('参考文献：多行接续合并，重复页眉/页码/附录不混入', JSON.stringify(parsed.entries.map((e) => e.num)))
+    : bad('参考文献切段结果不对', JSON.stringify(parsed).slice(0, 240))
+
+  function w(text, x1, y1, x2, y2) {
+    return '<word xMin="' + x1 + '" yMin="' + y1 + '" xMax="' + x2 + '" yMax="' + y2 + '">' + text + '</word>'
+  }
+  const refs = Array.from({ length: 35 }, (_, i) => '[' + (i + 1) + '] Ref ' + (i + 1) + '.').join('\n')
+  const bbox = '<doc><page width="100" height="200">' +
+    w('Intro', 10, 20, 20, 28) + w('[1]', 22, 20, 32, 28) + w('text', 35, 20, 45, 28) +
+    w('[2', 10, 100, 14, 108) + w('–3]', 14.5, 100, 20, 108) + w('[0,1]', 10, 70, 20, 78) +
+    '</page><page width="100" height="200">' + w('[1]', 10, 20, 20, 28) + w('[99]', 30, 20, 45, 28) + '</page></doc>'
+  const built = buildPdfCitationIndex(bbox, 'Cover\fReferences\n' + refs)
+  const cite1 = built.citations.find((c) => c.page === 1 && c.nums.length === 1 && c.nums[0] === 1)
+  const cite23 = built.citations.find((c) => c.page === 1 && c.nums.join(',') === '2,3')
+  built.references.length === 35 && built.citations.length === 2 && cite1 && cite23 &&
+    cite1.x === 0.22 && cite1.y === 0.1 && cite1.w === 0.1 && cite1.h === 0.04 &&
+    cite23.x === 0.1 && cite23.y === 0.5 && cite23.w === 0.1 && cite23.h === 0.04
+    ? ok('bbox：跨词拼出 [2–3]、按页归一化坐标，已知编号才收，文献页/非法数学不收')
+    : bad('bbox 引用索引不对', JSON.stringify(built.citations).slice(0, 260))
+
+  const missing = await call('POST', 'pdf-citations', { root: fixtures, path: 'no-such-pdf.pdf' })
+  missing.status === 400 && missing.json && missing.json.ok === false && /PDF 不存在/.test(String(missing.json.error))
+    ? ok('pdf-citations：文件不存在明确报错') : bad('pdf-citations 缺文件没报错', missing.status + ' ' + missing.raw.slice(0, 120))
+
+  const citeDir = mkdtempSync(join(tmpdir(), 'moling-pdfcite-'))
+  try {
+    writeFileSync(join(citeDir, 'cite-probe.tex'), [
+      '\\documentclass{article}',
+      '\\begin{document}',
+      'See \\cite{one} and \\cite{two}.',
+      '\\begin{thebibliography}{9}',
+      '\\bibitem{one} Smith J. First citation title. Journal of Tests, 2020.',
+      '\\bibitem{two} Doe A. Second citation title. Journal of Tests, 2021.',
+      '\\end{thebibliography}',
+      '\\end{document}',
+      ''
+    ].join('\n'))
+    const opened = await call('POST', 'open-root', { root: citeDir })
+    if (!(opened.json && opened.json.ok)) bad('pdf-citations 测试目录 open-root 失败', JSON.stringify(opened.json).slice(0, 120))
+    else {
+      let compiled = await call('POST', 'compile', { root: citeDir, file: 'cite-probe.tex', mode: 'quick' })
+      // 第一趟 \cite 会是 [?]；quick 单趟不自动重跑，引用测试需要再编一趟让编号定下来。
+      if (compiled.json && compiled.json.ok && compiled.json.value.success) {
+        compiled = await call('POST', 'compile', { root: citeDir, file: 'cite-probe.tex', mode: 'quick' })
+      }
+      if (!(compiled.json && compiled.json.ok && compiled.json.value.success))
+        bad('pdf-citations 测试用编译失败', JSON.stringify(compiled.json).slice(0, 240))
+      else {
+        const got = await call('POST', 'pdf-citations', { root: citeDir, path: compiled.json.value.pdfRel })
+        const val = got.json && got.json.ok ? got.json.value : null
+        if (!val) {
+          if (/pdftotext/.test(String(got.json && got.json.error))) skip('没找到 pdftotext，跳过 pdf-citations 真实端点')
+          else bad('pdf-citations 端点失败', got.status + ' ' + got.raw.slice(0, 200))
+        } else {
+          const nums = val.references.map((r) => r.num).join(',')
+          nums === '1,2' && val.references[0].text.includes('First citation title') && val.references[1].text.includes('Second citation title')
+            ? ok('pdf-citations：真实 PDF 里抽出两条参考文献', val.references.map((r) => r.text.slice(0, 32)).join(' | '))
+            : bad('pdf-citations 参考文献不对', JSON.stringify(val.references).slice(0, 240))
+          const hit1 = val.citations.some((c) => c.nums.includes(1))
+          const hit2 = val.citations.some((c) => c.nums.includes(2))
+          hit1 && hit2 && val.citations.every((c) => c.page >= 1 && c.x >= 0 && c.x <= 1 && c.y >= 0 && c.y <= 1 && c.w > 0 && c.h > 0)
+            ? ok('pdf-citations：正文里的 [1] [2] 都命中且坐标归一化', val.citations.length + ' 处')
+            : bad('pdf-citations 引用命中不对', JSON.stringify(val.citations).slice(0, 240))
+        }
+      }
+    }
+  } finally {
+    try { rmSync(citeDir, { recursive: true, force: true }) } catch { /* 忽略 */ }
+  }
+}
+
 console.log('6) 显式打开目录 / 按绝对路径打开文件')
 {
   const imported = mkdtempSync(join(tmpdir(), 'moling-api-'))
@@ -852,6 +941,15 @@ console.log('15) 投屏观众页（/moling/present 中转）')
   page.raw.includes(PRESENT_PREFIX + '/state') && page.raw.includes(PRESENT_PREFIX + '/key')
     ? ok('观众页把状态/按键接到本前缀')
     : bad('观众页没接中转端点', page.raw.slice(0, 300))
+  page.raw.includes('?wait=1') && page.raw.includes('function poll()')
+    ? ok('观众页用长轮询取状态（隐藏页的定时器节流拖不慢它）')
+    : bad('观众页没走长轮询', page.raw.slice(0, 400))
+  page.raw.includes('setTimeout(function () { if (ctrl) ctrl.abort() }, 5000)') && page.raw.includes('if (Date.now() - startedAt < 250) setTimeout(poll, 220)')
+    ? ok('长轮询有 5 秒兜底 + 秒回时退避（旧宿主也不会打爆）')
+    : bad('长轮询缺兜底/退避', page.raw.slice(0, 400))
+  page.raw.includes('\"pagehide\"') && page.raw.includes('navigator.sendBeacon(BYE_URL)')
+    ? ok('关窗 / 刷新时 sendBeacon 告别（立刻判死，不等判活窗口过期）')
+    : bad('观众页没有关窗告别', page.raw.slice(0, 400))
 
   const empty = await callPresent('GET', 'state')
   empty.json && empty.json.value && empty.json.value.live === false && empty.json.value.page === 1
@@ -895,6 +993,53 @@ console.log('15) 投屏观众页（/moling/present 中转）')
   stopped.json && stopped.json.value && stopped.json.value.live === false
     ? ok('收摊时 live:false（观众页回到等待放映）')
     : bad('live:false 没写进去', JSON.stringify(stopped.json).slice(0, 160))
+
+  // 观众窗还在不在（用户 2026-12-13）：点投屏时先问宿主「观众页最近来取过状态吗」，
+  // 还开着就复用那个 Edge 窗口，关掉了才新开。判活三档：挂着长轮询 / 长轮询刚回的空档 /
+  // 旧版短轮询的 45 秒窗口；正常关窗由 pagehide 的 /bye 立刻报死。
+  {
+    await callPresent('GET', 'state')
+    const alive = await callPresent('GET', 'presence')
+    alive.json && alive.json.value && alive.json.value.alive === true
+      ? ok('观众页刚取过状态 → presence 判活（复用同一个窗口）')
+      : bad('presence 没判活', JSON.stringify(alive.json).slice(0, 160))
+
+    // 长轮询：观众页把请求挂住，不靠定时器 —— 浏览器对隐藏页的定时器节流拖不慢它
+    const startedAt = Date.now()
+    const pending = callPresent('GET', 'state?wait=1')
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    const holding = await callPresent('GET', 'presence')
+    holding.json && holding.json.value && holding.json.value.waiting >= 1 && holding.json.value.alive === true
+      ? ok('长轮询挂着 → presence 判活（连接本身就是窗口还活着的证据）')
+      : bad('挂着的长轮询没被算作活着', JSON.stringify(holding.json).slice(0, 160))
+    await callPresent('POST', 'state', { page: 7, total: 9, live: true })
+    const woke = await pending
+    const latency = Date.now() - startedAt
+    woke.json && woke.json.value && woke.json.value.page === 7 && latency < 900
+      ? ok('状态一变，挂着的长轮询立刻回（' + latency + 'ms）')
+      : bad('长轮询没被状态唤醒', latency + 'ms ' + JSON.stringify(woke.json).slice(0, 160))
+
+    // 没有变化也要到点回一条：观众页拿到就立刻续上，循环由网络回调驱动
+    const idleAt = Date.now()
+    const idle = await callPresent('GET', 'state?wait=1')
+    const idleMs = Date.now() - idleAt
+    idle.status === 200 && idleMs >= 1200 && idleMs < 4000
+      ? ok('没有变化也到点回（' + idleMs + 'ms），观众页据此续轮询')
+      : bad('长轮询到点没回', idleMs + 'ms status=' + idle.status)
+
+    // 关窗 / 刷新：pagehide 的 sendBeacon 打 /bye，立刻判死（不用等 45 秒窗口过期）
+    await callPresent('POST', 'bye')
+    const gone = await callPresent('GET', 'presence')
+    gone.json && gone.json.value && gone.json.value.alive === false && gone.json.value.waiting === 0
+      ? ok('关窗告别 /bye → 立刻判死（下次投屏直接开新窗）')
+      : bad('/bye 没清掉判活', JSON.stringify(gone.json).slice(0, 160))
+
+    present.resetPresent()
+    const reset = await callPresent('GET', 'presence')
+    reset.json && reset.json.value && reset.json.value.alive === false
+      ? ok('resetPresent 清掉报到时间（自测之间不串味）')
+      : bad('resetPresent 没清报到时间', JSON.stringify(reset.json).slice(0, 160))
+  }
 
   const missing = await callPresent('GET', 'nope')
   missing.status === 404
